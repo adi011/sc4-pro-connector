@@ -1,0 +1,10 @@
+# Normalize text files: LF in the repo, native endings on checkout.
+# (Repo must stay Linux-friendly; Windows checkouts get CRLF automatically.)
+* text=auto
+
+# PowerShell scripts: keep LF in repo (works everywhere)
+*.ps1 text eol=lf
+
+# Explicit binary types (never touched by normalization)
+*.exe binary
+*.dll binary

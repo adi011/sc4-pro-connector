@@ -1,0 +1,23 @@
+[package]
+name = "sc4-capture"
+version = "0.5.0"
+edition = "2021"
+description = "Voice Caddie SC4 Pro BLE shot-data capture tool (two-way, with ACK engine)"
+license = "MIT"
+
+[dependencies]
+btleplug = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "io-util", "net", "sync"] }
+futures = "0.3"
+anyhow = "1"
+uuid = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json = "1"
+serde_yaml = "0.9"
+serde = { version = "1.0.230", features = ["derive"] }
+
+[profile.release]
+lto = true
+debug = 1
+strip = false

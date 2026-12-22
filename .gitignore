@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+
+# Runtime config (auto-created with defaults on first run)
+sc4-capture.yaml
+
+# Live capture logs (regenerable)
+*.log
+
+# OS / editor cruft
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
