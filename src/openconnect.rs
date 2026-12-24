@@ -48,6 +48,30 @@ use crate::protocol::ShotData;
 pub const MPS_TO_MPH: f64 = 2.23694;
 pub const M_TO_YARDS: f64 = 1.09361;
 
+/// SC4 Pro "launch angle not measured" sentinel: when the launch sensor
+/// fails the radar sends exactly 115.0f (`00 00 E6 42`) — observed live
+/// 2026-12-24 (shots #2/#3); Muni simulated a backward-flying ball at that
+/// angle. Anything outside a plausible golf range counts as not-measured and
+/// is replaced with [`DEFAULT_LAUNCH_ANGLE_DEG`] before forwarding (NaN
+/// included). Shot data (carry, speeds, spin) stays intact — the shot is
+/// still real, just missing one parameter.
+///
+/// The fallback is deliberately **low** (10°): observed misreads skew low,
+/// so a low launch angle is the safe assumption (user guidance, 2026-12-24).
+const VLA_MIN_DEG: f64 = -5.0;
+const VLA_MAX_DEG: f64 = 60.0;
+const DEFAULT_LAUNCH_ANGLE_DEG: f64 = 10.0;
+
+/// Returns `(angle, replaced)`: the launch angle to send, and whether it was
+/// substituted (input implausible → [`DEFAULT_LAUNCH_ANGLE_DEG`]).
+pub fn sanitize_launch_angle(vla_deg: f64) -> (f64, bool) {
+    if vla_deg >= VLA_MIN_DEG && vla_deg <= VLA_MAX_DEG {
+        (vla_deg, false)
+    } else {
+        (DEFAULT_LAUNCH_ANGLE_DEG, true)
+    }
+}
+
 pub const DEFAULT_DEVICE_ID: &str = "SC4Pro Bridge 1.0";
 
 /// Heartbeat cadence for the simulator connection (Open Connect allows
@@ -301,8 +325,20 @@ impl Bridge {
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break }; // capture loop ended
                     match msg {
-                        BridgeMsg::Shot(d) => {
+                        BridgeMsg::Shot(mut d) => {
                             shot_no += 1;
+                            // Radar sentinel guard: an unmeasured launch angle
+                            // (115.0f on the SC4 Pro) makes sims fly the ball
+                            // backward — substitute a plausible default.
+                            let (vla, replaced) = sanitize_launch_angle(d.launch_angle_deg as f64);
+                            if replaced {
+                                log.warn(&format!(
+                                    "launch angle {:.1}° implausible (radar did not measure \
+                                     it; SC4 Pro sentinel is 115.0°) — forwarding {:.0}° instead",
+                                    d.launch_angle_deg, DEFAULT_LAUNCH_ANGLE_DEG
+                                ));
+                                d.launch_angle_deg = vla as f32;
+                            }
                             // Ensure connection (first shot may arrive before
                             // the idle-connect fired).
                             let fresh_connect = conn.is_none();
@@ -618,6 +654,24 @@ mod tests {
         assert!(v["ShotDataOptions"]["ContainsBallData"].as_bool().unwrap());
         assert!(v["ShotDataOptions"]["ContainsClubData"].as_bool().unwrap());
         assert!(!v["ShotDataOptions"]["IsHeartBeat"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn launch_angle_sentinel_is_replaced() {
+        // Plausible angles pass through unchanged (bounds inclusive).
+        assert_eq!(sanitize_launch_angle(19.14), (19.14, false));
+        assert_eq!(sanitize_launch_angle(0.0), (0.0, false));
+        assert_eq!(sanitize_launch_angle(VLA_MIN_DEG), (VLA_MIN_DEG, false));
+        assert_eq!(sanitize_launch_angle(VLA_MAX_DEG), (VLA_MAX_DEG, false));
+        // The SC4 Pro "not measured" sentinel (live-observed 2026-12-24).
+        assert_eq!(
+            sanitize_launch_angle(115.0),
+            (DEFAULT_LAUNCH_ANGLE_DEG, true)
+        );
+        // Out-of-range and NaN are replaced too.
+        assert_eq!(sanitize_launch_angle(60.5), (DEFAULT_LAUNCH_ANGLE_DEG, true));
+        assert_eq!(sanitize_launch_angle(-5.5), (DEFAULT_LAUNCH_ANGLE_DEG, true));
+        assert!(sanitize_launch_angle(f64::NAN).1);
     }
 
     #[test]
