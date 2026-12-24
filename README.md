@@ -106,10 +106,52 @@ sim:
   retry_secs: 5.0      # reconnect interval while unreachable
   club_sync: true      # apply the sim's club to the radar (see below)
 
+csv:
+  enabled: false       # true = export every shot as a CSV row
+  file: shots.csv      # overwritten at each start
+  fields: all          # or an explicit list (see below)
+
 demo_shot: false       # test modes (need sim.enabled)
 demo_count: 1
 sim_only: false
 ```
+
+## CSV shot export
+
+Optional (off by default). With `csv.enabled: true`, every completed radar
+shot is appended as one row to `csv.file` (default `shots.csv`, overwritten
+at each start, like the log). `csv.fields` selects the columns — `all`
+(default) or an explicit list; speeds export in **mph**, distances in
+**yards**, angles in degrees, spin in rpm:
+
+| field | column | notes |
+|---|---|---|
+| `shot` | shot | session shot number |
+| `time` | time | completion time (local) |
+| `club` | club | club selected at shot time (empty if none) |
+| `ball_speed` | ball_speed_mph | |
+| `club_speed` | club_speed_mph | swing speed |
+| `smash` | smash_factor | derived: ball / club speed |
+| `launch_angle` | launch_angle_deg | as forwarded to the sim (115° sentinel → 10° fallback) |
+| `launch_direction` | launch_direction_deg | + right / − left |
+| `carry` | carry_yd | |
+| `apex` | apex_yd | |
+| `back_spin` | back_spin_rpm | |
+| `side_spin` | side_spin_rpm | + right / − left |
+| `spin_axis` | spin_axis_deg | |
+| `attack_angle` | attack_angle_deg | |
+| `club_path` | club_path_deg | |
+
+Example — carry + speeds only:
+
+```yaml
+csv:
+  enabled: true
+  fields: [shot, time, club, ball_speed, club_speed, smash, carry]
+```
+
+Unknown field names, duplicates, and empty lists are rejected at startup
+with the list of available names.
 
 ## Simulator bridge (Open Connect)
 

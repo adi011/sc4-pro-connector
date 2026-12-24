@@ -22,8 +22,9 @@
 //!
 //! The config covers everything: radar device, ACK engine, logging, club,
 //! the simulator bridge (`sim:` section — enabled, host, port, device_id,
-//! retry_secs, club_sync) and the test modes (`demo_shot`, `demo_count`,
-//! `sim_only`). See DEFAULT_CONFIG_TEMPLATE for the full schema.
+//! retry_secs, club_sync), the CSV shot export (`csv:` section) and the
+//! test modes (`demo_shot`, `demo_count`, `sim_only`). See
+//! DEFAULT_CONFIG_TEMPLATE for the full schema.
 
 mod openconnect;
 mod protocol;
@@ -74,6 +75,9 @@ struct Cli {
 // ---------------------------------------------------------------------- config
 
 const DEFAULT_CONFIG_FILE: &str = "sc4-capture.yaml";
+
+/// Default CSV export file (config `csv.file`), relative to the current dir.
+const DEFAULT_CSV_FILE: &str = "shots.csv";
 
 /// Simulator bridge defaults: Muni Golf listens on 127.0.0.1:9210 (GSPro on
 /// :921 — set `sim.port: 921` for it).
@@ -137,6 +141,22 @@ sim:
   # have no device equivalent
   club_sync: true
 
+# --- CSV shot export (optional; disabled by default) ---
+
+csv:
+  # true = write every completed radar shot as one row to the CSV file
+  enabled: false
+  # output file — overwritten at each start (like the log file)
+  file: shots.csv
+  # fields to export: all, or a list of names. Available: shot, time,
+  # club, ball_speed, club_speed (swing), smash, launch_angle,
+  # launch_direction, carry, apex, back_spin, side_spin, spin_axis,
+  # attack_angle, club_path
+  # speeds export in mph, distances in yards; angles in degrees, spin in
+  # rpm. launch_angle is the value forwarded to the simulator (the
+  # radar's unmeasured-launch 115° sentinel becomes the low fallback).
+  fields: all
+
 # --- test modes (no radar needed; both require sim.enabled) ---
 
 # true = send synthetic shots through the simulator bridge and exit
@@ -165,6 +185,14 @@ struct SimConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct CsvConfig {
+    enabled: Option<bool>,
+    file: Option<String>,
+    fields: Option<serde_yaml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
     device: Option<String>,
     ack_mode: Option<String>,
@@ -176,6 +204,7 @@ struct Config {
     poll_secs: Option<f64>,
     club: Option<String>,
     sim: Option<SimConfig>,
+    csv: Option<CsvConfig>,
     demo_shot: Option<bool>,
     demo_count: Option<u32>,
     sim_only: Option<bool>,
@@ -300,6 +329,234 @@ impl Logger {
     }
 }
 
+// ------------------------------------------------------------------ CSV export
+
+/// One exportable CSV column. Config names (`csv.fields`) are the short
+/// keys; CSV headers carry the unit. Speeds export in mph and distances in
+/// yards (the golf-standard units the simulator bridge also uses); angles
+/// in degrees, spin in rpm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CsvField {
+    /// Session shot number (1-based, completion order)
+    Shot,
+    /// Shot completion time, local, "YYYY-MM-DD HH:MM:SS"
+    Time,
+    /// Club selected at shot time (config `club` + sim club sync); empty if none
+    Club,
+    BallSpeed,
+    /// Club (swing) speed
+    ClubSpeed,
+    /// Derived: ball speed / club speed
+    Smash,
+    LaunchAngle,
+    /// Launch direction (+ right / − left)
+    LaunchDirection,
+    Carry,
+    Apex,
+    BackSpin,
+    SideSpin,
+    SpinAxis,
+    AttackAngle,
+    ClubPath,
+}
+
+impl CsvField {
+    const ALL: &'static [CsvField] = &[
+        CsvField::Shot,
+        CsvField::Time,
+        CsvField::Club,
+        CsvField::BallSpeed,
+        CsvField::ClubSpeed,
+        CsvField::Smash,
+        CsvField::LaunchAngle,
+        CsvField::LaunchDirection,
+        CsvField::Carry,
+        CsvField::Apex,
+        CsvField::BackSpin,
+        CsvField::SideSpin,
+        CsvField::SpinAxis,
+        CsvField::AttackAngle,
+        CsvField::ClubPath,
+    ];
+
+    /// Config key (case/whitespace-insensitive).
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shot" => Some(Self::Shot),
+            "time" => Some(Self::Time),
+            "club" => Some(Self::Club),
+            "ball_speed" => Some(Self::BallSpeed),
+            "club_speed" => Some(Self::ClubSpeed),
+            "smash" => Some(Self::Smash),
+            "launch_angle" => Some(Self::LaunchAngle),
+            "launch_direction" => Some(Self::LaunchDirection),
+            "carry" => Some(Self::Carry),
+            "apex" => Some(Self::Apex),
+            "back_spin" => Some(Self::BackSpin),
+            "side_spin" => Some(Self::SideSpin),
+            "spin_axis" => Some(Self::SpinAxis),
+            "attack_angle" => Some(Self::AttackAngle),
+            "club_path" => Some(Self::ClubPath),
+            _ => None,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Shot => "shot",
+            Self::Time => "time",
+            Self::Club => "club",
+            Self::BallSpeed => "ball_speed",
+            Self::ClubSpeed => "club_speed",
+            Self::Smash => "smash",
+            Self::LaunchAngle => "launch_angle",
+            Self::LaunchDirection => "launch_direction",
+            Self::Carry => "carry",
+            Self::Apex => "apex",
+            Self::BackSpin => "back_spin",
+            Self::SideSpin => "side_spin",
+            Self::SpinAxis => "spin_axis",
+            Self::AttackAngle => "attack_angle",
+            Self::ClubPath => "club_path",
+        }
+    }
+
+    fn header(&self) -> &'static str {
+        match self {
+            Self::Shot => "shot",
+            Self::Time => "time",
+            Self::Club => "club",
+            Self::BallSpeed => "ball_speed_mph",
+            Self::ClubSpeed => "club_speed_mph",
+            Self::Smash => "smash_factor",
+            Self::LaunchAngle => "launch_angle_deg",
+            Self::LaunchDirection => "launch_direction_deg",
+            Self::Carry => "carry_yd",
+            Self::Apex => "apex_yd",
+            Self::BackSpin => "back_spin_rpm",
+            Self::SideSpin => "side_spin_rpm",
+            Self::SpinAxis => "spin_axis_deg",
+            Self::AttackAngle => "attack_angle_deg",
+            Self::ClubPath => "club_path_deg",
+        }
+    }
+
+    /// Format one cell for a completed shot.
+    fn cell(self, shot_no: u64, d: &protocol::ShotData, club: Option<u8>) -> String {
+        match self {
+            Self::Shot => shot_no.to_string(),
+            Self::Time => Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            Self::Club => club.map(protocol::club_name).unwrap_or("").to_string(),
+            Self::BallSpeed => {
+                format!("{:.1}", d.ball_speed_mps * openconnect::MPS_TO_MPH as f32)
+            }
+            Self::ClubSpeed => {
+                format!("{:.1}", d.club_speed_mps * openconnect::MPS_TO_MPH as f32)
+            }
+            Self::Smash => {
+                if d.club_speed_mps > 0.0 {
+                    format!("{:.2}", d.ball_speed_mps / d.club_speed_mps)
+                } else {
+                    String::new()
+                }
+            }
+            // Same value the simulator receives: the radar's unmeasured
+            // launch sentinel (115°) is replaced by the low fallback.
+            Self::LaunchAngle => {
+                let (v, _) = openconnect::sanitize_launch_angle(d.launch_angle_deg as f64);
+                format!("{:.1}", v)
+            }
+            Self::LaunchDirection => format!("{:+.1}", d.launch_direction_deg),
+            Self::Carry => format!("{:.1}", d.carry_m * openconnect::M_TO_YARDS as f32),
+            Self::Apex => format!("{:.1}", d.apex_m * openconnect::M_TO_YARDS as f32),
+            Self::BackSpin => d.back_spin_rpm.to_string(),
+            Self::SideSpin => format!("{:+}", d.side_spin_rpm),
+            Self::SpinAxis => format!("{:+.2}", d.spin_axis_deg),
+            Self::AttackAngle => format!("{:+.2}", d.attack_angle_deg),
+            Self::ClubPath => format!("{:+.2}", d.club_path_deg),
+        }
+    }
+}
+
+/// Parse `csv.fields` from the config: omitted or `all` → every field (in
+/// [`CsvField::ALL`] order); a string or list of names → just those (order
+/// preserved; a bare string counts as one field). Unknown names,
+/// duplicates, and empty lists are rejected with the available names.
+fn parse_csv_fields(v: Option<&serde_yaml::Value>) -> Result<Vec<CsvField>> {
+    let all = || CsvField::ALL.to_vec();
+    let names: Vec<String> = match v {
+        None => return Ok(all()),
+        Some(serde_yaml::Value::String(s)) => {
+            if s.trim().eq_ignore_ascii_case("all") {
+                return Ok(all());
+            }
+            vec![s.clone()]
+        }
+        Some(serde_yaml::Value::Sequence(seq)) => seq
+            .iter()
+            .map(|x| match x {
+                serde_yaml::Value::String(s) => Ok(s.clone()),
+                other => bail!("csv.fields entries must be strings, got {other:?}"),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(other) => bail!("csv.fields must be 'all' or a list of field names, got {other:?}"),
+    };
+    let mut out: Vec<CsvField> = Vec::with_capacity(names.len());
+    for n in &names {
+        let Some(f) = CsvField::parse(n) else {
+            bail!(
+                "unknown csv field '{n}' — available: {}",
+                CsvField::ALL
+                    .iter()
+                    .map(|f| f.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        if out.contains(&f) {
+            bail!("duplicate csv field '{}'", f.name());
+        }
+        out.push(f);
+    }
+    if out.is_empty() {
+        bail!("csv.fields must not be empty (use 'all' or a list of field names)");
+    }
+    Ok(out)
+}
+
+/// CSV shot exporter: creates/overwrites the file with a header row on
+/// construction, appends one row per completed shot.
+struct CsvExport {
+    file: std::fs::File,
+    fields: Vec<CsvField>,
+}
+
+impl CsvExport {
+    fn new(path: &Path, fields: Vec<CsvField>) -> Result<Self> {
+        let mut file = std::fs::File::create(path)
+            .with_context(|| format!("cannot create CSV file {}", path.display()))?;
+        let header = fields
+            .iter()
+            .map(|f| f.header())
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(file, "{header}").context("cannot write CSV header")?;
+        file.flush().context("cannot flush CSV header")?;
+        Ok(Self { file, fields })
+    }
+
+    fn write_row(&mut self, shot_no: u64, d: &protocol::ShotData, club: Option<u8>) -> Result<()> {
+        let cells = self
+            .fields
+            .iter()
+            .map(|f| f.cell(shot_no, d, club))
+            .collect::<Vec<_>>();
+        writeln!(self.file, "{}", cells.join(","))
+            .with_context(|| "cannot write CSV row".to_string())?;
+        self.file.flush().context("cannot flush CSV row")
+    }
+}
+
 #[cfg(test)]
 mod cfg_tests {
     use super::*;
@@ -395,6 +652,88 @@ mod cfg_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("invalid YAML"), "got: {msg}");
         assert!(msg.contains("target"), "got: {msg}");
+        std::fs::remove_file(&p).ok();
+    }
+
+    fn yaml_value(s: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn csv_fields_parse() {
+        // omitted or "all" (any case) → every field, in order
+        assert_eq!(parse_csv_fields(None).unwrap(), CsvField::ALL);
+        assert_eq!(parse_csv_fields(Some(&yaml_value("all"))).unwrap(), CsvField::ALL);
+        assert_eq!(parse_csv_fields(Some(&yaml_value(" ALL "))).unwrap(), CsvField::ALL);
+        // list → subset, order preserved
+        assert_eq!(
+            parse_csv_fields(Some(&yaml_value("[ball_speed, carry]"))).unwrap(),
+            vec![CsvField::BallSpeed, CsvField::Carry]
+        );
+        // bare string counts as one field
+        assert_eq!(
+            parse_csv_fields(Some(&yaml_value("carry"))).unwrap(),
+            vec![CsvField::Carry]
+        );
+        // unknown name → error listing the available fields
+        let msg = format!(
+            "{}",
+            parse_csv_fields(Some(&yaml_value("[nope]"))).unwrap_err()
+        );
+        assert!(msg.contains("nope"), "got: {msg}");
+        assert!(msg.contains("ball_speed"), "got: {msg}");
+        // duplicates rejected
+        assert!(parse_csv_fields(Some(&yaml_value("[carry, carry]"))).is_err());
+        // empty list rejected
+        assert!(parse_csv_fields(Some(&yaml_value("[]"))).is_err());
+        // wrong type rejected
+        assert!(parse_csv_fields(Some(&yaml_value("42"))).is_err());
+        assert!(parse_csv_fields(Some(&yaml_value("[1, 2]"))).is_err());
+    }
+
+    #[test]
+    fn csv_rows_export_selected_fields() {
+        let p = tmp("csv-rows");
+        let _ = std::fs::remove_file(&p);
+        let fields = parse_csv_fields(Some(&yaml_value(
+            "[shot, club, ball_speed, smash, launch_angle, carry]",
+        )))
+        .unwrap();
+        let mut csv = CsvExport::new(&p, fields).unwrap();
+        let mut d = openconnect::demo_shot_data();
+        csv.write_row(1, &d, Some(protocol::CLUB_7_IRON)).unwrap();
+        // Radar sentinel → low fallback, same value the simulator receives.
+        d.launch_angle_deg = 115.0;
+        csv.write_row(2, &d, None).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "shot,club,ball_speed_mph,smash_factor,launch_angle_deg,carry_yd"
+        );
+        // demo shot: 34.87 m/s = 78.0 mph; smash 34.87/25.61 = 1.36;
+        // carry 73.70 m = 80.6 yd; launch 12.09° → 12.1
+        assert_eq!(
+            lines[1],
+            format!("1,{},78.0,1.36,12.1,80.6", protocol::club_name(protocol::CLUB_7_IRON))
+        );
+        // no club → empty cell; sentinel launch → 10.0 fallback
+        assert_eq!(lines[2], "2,,78.0,1.36,10.0,80.6", "got: {}", lines[2]);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn csv_template_has_defaults() {
+        let p = tmp("csv-template");
+        let _ = std::fs::remove_file(&p);
+        load_config(&p).unwrap(); // creates the template
+        let text = std::fs::read_to_string(&p).unwrap();
+        let back: Config = serde_yaml::from_str(&text).unwrap();
+        let csv = back.csv.unwrap();
+        assert_eq!(csv.enabled, Some(false)); // disabled by default
+        assert_eq!(csv.file.as_deref(), Some("shots.csv"));
+        // fields: all → every field
+        assert_eq!(parse_csv_fields(csv.fields.as_ref()).unwrap(), CsvField::ALL);
         std::fs::remove_file(&p).ok();
     }
 
@@ -578,6 +917,8 @@ async fn process_frame(
     reasm: &Mutex<protocol::ShotReassembler>,
     stats: &Mutex<AckStats>,
     bridge_tx: &Option<mpsc::Sender<openconnect::BridgeMsg>>,
+    csv: Option<&mut CsvExport>,
+    club_now: Option<u8>,
     log: &Logger,
 ) {
     let Some(frame) = protocol::parse_frame(bytes) else {
@@ -605,6 +946,12 @@ async fn process_frame(
         let completed = reasm.lock().unwrap().feed(idx, seq, bytes);
         if let Some((shot_no, idx2, data)) = completed {
             log.shot(&data.summary(shot_no, idx2));
+            // CSV export (if enabled) — before the bridge send moves `data`.
+            if let Some(csv) = csv {
+                if let Err(e) = csv.write_row(shot_no, &data, club_now) {
+                    log.warn(&format!("CSV export: row not written ({e:#})"));
+                }
+            }
             // Forward the decoded shot to the simulator bridge (if enabled).
             if let Some(tx) = bridge_tx {
                 match tx.try_send(openconnect::BridgeMsg::Shot(data)) {
@@ -774,6 +1121,18 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    // ---- CSV shot export settings (validated even when disabled, so typos
+    // surface at startup) ----
+    let csv_cfg = cfg.csv.unwrap_or_default();
+    let csv_enabled = csv_cfg.enabled.unwrap_or(false);
+    let csv_fields = parse_csv_fields(csv_cfg.fields.as_ref())?;
+    let csv_path = PathBuf::from(
+        csv_cfg
+            .file
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CSV_FILE.to_string()),
+    );
+
     // ---- simulator bridge settings ----
     let sim_cfg = cfg.sim.unwrap_or_default();
     let sim_enabled = sim_cfg.enabled.unwrap_or(true);
@@ -807,7 +1166,7 @@ async fn main() -> Result<()> {
         }
     ));
     log.info(&format!(
-        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} sim={}",
+        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} sim={} csv={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         device,
@@ -832,6 +1191,11 @@ async fn main() -> Result<()> {
                 "{sim_addr} as '{device_id}' (retry {:.0}s, club_sync={})",
                 sim_retry_secs, club_sync
             )
+        } else {
+            "off".to_string()
+        },
+        if csv_enabled {
+            format!("{} ({} fields)", csv_path.display(), csv_fields.len())
         } else {
             "off".to_string()
         },
@@ -947,6 +1311,14 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+
+    // CSV exporter (if enabled): file created/overwritten here with the
+    // header row; one row appended per completed radar shot.
+    let mut csv_out = if csv_enabled {
+        Some(CsvExport::new(&csv_path, csv_fields)?)
+    } else {
+        None
+    };
 
     let manager = Manager::new()
         .await
@@ -1072,7 +1444,8 @@ async fn main() -> Result<()> {
                         log.rx(&format!("{}B: {}", vn.value.len(), hexdump(&vn.value)));
                         process_frame(
                             &vn.value, &target, &write_char, write_type,
-                            ack_mode, &custom_reply, &reasm, &stats, &bridge_tx, &log,
+                            ack_mode, &custom_reply, &reasm, &stats, &bridge_tx,
+                            csv_out.as_mut(), current_club, &log,
                         ).await;
                     }
                     None => {
