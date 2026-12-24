@@ -29,14 +29,16 @@ any combination works at once. The ready-made configs in
 - All three can run at the same time (e.g. simulator **and** CSV)
 - Handles the radar's occasional misreads gracefully
   ([see below](#misread-shots))
-- Cross-platform: a single binary for Windows and Linux
+- Cross-platform: one self-contained binary for Windows, Linux and macOS
 - Everything is also written to a log file you can inspect
 
 ## Requirements
 
 - A **Voice Caddie SC4 Pro** radar
-- **Windows** (prebuilt binaries on this repository's Releases page) or
-  **Linux** (build from source — see below)
+- A computer with Bluetooth LE:
+  - **Windows 10/11** — prebuilt binaries on this repository's Releases page
+  - **Linux** or **macOS 10.15+** — build from source (no prebuilt
+    binaries; see [Building from source](#building-from-source))
 - For simulator mode: a simulator that speaks **Open Connect**
   (Muni Golf, GSPro, …)
 
@@ -254,17 +256,29 @@ default).
 
 ## Building from source
 
-Prebuilt Windows binaries are on the Releases page. To build yourself
-(Windows, Linux or macOS — anywhere Rust runs):
+Prebuilt binaries are Windows-only (Releases page). To build yourself:
 
-1. Install Rust: <https://rustup.rs>
-2. In this folder:
+1. Install Rust from <https://rustup.rs> — the latest stable release works.
+2. Platform prerequisites:
+   - **Windows:** the default toolchain needs the *Visual Studio Build
+     Tools* with the “Desktop development in C++” workload installed.
+   - **Linux:** Bluetooth LE via BlueZ — standard on desktop
+     distributions; nothing extra is needed to build.
+   - **macOS (10.15+):** nothing extra to build, but before the first run
+     grant Bluetooth permission to your terminal (System Settings →
+     Privacy & Security → Bluetooth) — without it the scan finds nothing.
+3. In the repository folder:
 
    ```
    cargo build --release
    ```
 
 The binary ends up in `target/release/` (`sc4-capture.exe` on Windows).
+Run it as described in the [Quick start](#quick-start).
+
+Only Windows has been validated against the real radar; Linux/macOS
+support comes from the underlying Bluetooth library and is untested with
+the SC4 Pro.
 
 ## License
 
