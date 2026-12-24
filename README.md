@@ -1,7 +1,8 @@
 # sc4-capture
 
 Send shots from your **Voice Caddie SC4 Pro** golf radar to a golf simulator,
-a CSV file, or your own app — over Bluetooth.
+a CSV file, or your own app. Bluetooth is used only for the connection to the
+radar — shots are then forwarded over your network or written to disk.
 
 Hit shots with the radar and the tool captures them live, then forwards them
 to wherever you configure: your simulator (Muni Golf, GSPro, or anything
@@ -50,8 +51,7 @@ any combination works at once. The ready-made configs in
 
 ## Quick start
 
-1. **Pair the radar** in your OS Bluetooth settings. The radar shows a
-   6-digit PIN on its screen.
+1. **Pair the radar** in your OS Bluetooth settings.
 2. **Close any other app that uses the radar** — E6 Connect, the Voice Caddie
    app, etc. Bluetooth allows only one connection at a time.
 3. **Get the tool** — download `sc4-capture.exe` from the Releases page
@@ -251,7 +251,7 @@ unaffected.
 
 | Problem | Fix |
 |---|---|
-| “No radar found” | Pair the radar in your OS Bluetooth settings first (PIN shown on the radar screen). Close E6 Connect / the Voice Caddie app — Bluetooth allows only one connection. Power-cycle the radar. Increase `scan_secs` if needed. |
+| “No radar found” | Pair the radar in your OS Bluetooth settings first. Close E6 Connect / the Voice Caddie app — Bluetooth allows only one connection. Power-cycle the radar. Increase `scan_secs` if needed. |
 | Simulator shows nothing | The simulator must be running. Check the port: Muni Golf = `9210`, GSPro = `921`. Look at `live_test.log` for details. |
 | Ball flies backward in the simulator | The radar misread the launch angle — see [Misread shots](#misread-shots). |
 | Need the API from another device | Set `http.host: 0.0.0.0`. |

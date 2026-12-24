@@ -9,8 +9,7 @@
 #   sc4-capture.exe muni.yaml
 #
 # Before you start:
-#   1. Pair the SC4 Pro radar in your OS Bluetooth settings (the radar shows
-#      a 6-digit PIN on its screen).
+#   1. Pair the SC4 Pro radar in your OS Bluetooth settings.
 #   2. Close E6 Connect or any other app using the radar — Bluetooth allows
 #      only one connection at a time.
 #   3. Start Muni Golf, then start this tool.
