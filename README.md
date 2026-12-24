@@ -39,6 +39,9 @@ any combination works at once. The ready-made configs in
   - **Windows 10/11** — prebuilt binaries on this repository's Releases page
   - **Linux** or **macOS 10.15+** — build from source (no prebuilt
     binaries; see [Building from source](#building-from-source))
+- No installation or runtime libraries needed — the downloaded `.exe` runs
+  as-is (it only uses components built into Windows; no Visual C++
+  redistributable or other dependencies)
 - For simulator mode: a simulator that speaks **Open Connect**
   (Muni Golf, GSPro, …)
 
