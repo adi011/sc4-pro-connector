@@ -1,8 +1,11 @@
-# sc4-capture
+# sc4-capture — Voice Caddie SC4 Pro
 
 Send shots from your **Voice Caddie SC4 Pro** golf radar to a golf simulator,
 a CSV file, or your own app. Bluetooth is used only for the connection to the
 radar — shots are then forwarded over your network or written to disk.
+
+**SC4 Pro only:** the standard SC4 runs different firmware and is **not**
+supported.
 
 Hit shots with the radar and the tool captures them live, then forwards them
 to wherever you configure: your simulator (Muni Golf, GSPro, or anything
@@ -35,7 +38,8 @@ any combination works at once. The ready-made configs in
 
 ## Requirements
 
-- A **Voice Caddie SC4 Pro** radar
+- A **Voice Caddie SC4 Pro** radar — the standard SC4 is not supported
+  (different firmware)
 - A computer with Bluetooth LE:
   - **Windows 10/11** — prebuilt binary on this repository's Releases page
   - **Linux (x86_64)** — prebuilt binary on the Releases page (requires
