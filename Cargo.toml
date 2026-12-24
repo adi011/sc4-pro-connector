@@ -1,6 +1,6 @@
 [package]
 name = "sc4-capture"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Voice Caddie SC4 Pro BLE shot-data capture tool (two-way, with ACK engine)"
 license = "MIT"

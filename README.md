@@ -15,9 +15,9 @@ file.
 | Phase | State |
 |---|---|
 | Protocol reverse-engineering (framing, checksum, ACK, re-arm, club select) | ✅ done — wire format summarized below |
-| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.8.0 — live-validated on hardware |
-| Simulator connector (Open Connect TCP/JSON) | ✅ v0.8.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
-| HTTP API server (status / SSE shots / club select) | ✅ v0.8.0 — optional, off by default |
+| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.8.1 — live-validated on hardware |
+| Simulator connector (Open Connect TCP/JSON) | ✅ v0.8.1 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
+| HTTP API server (status / SSE shots / club select) | ✅ v0.8.1 — optional, off by default |
 
 ## What the radar speaks (short version)
 
@@ -99,6 +99,7 @@ scan_secs: 20
 write_without_response: false
 poll_secs: 2.0        # ShotReady re-arm cadence; 0 disables
 club: null            # driver, 3w-7w, 3h-7h, 3i-9i, pw, gw, sw, lw, putter
+ignore_missing_launch_angle: false  # drop misread shots (see below)
 
 sim:
   enabled: true        # false = disable Open Connect entirely
@@ -162,6 +163,28 @@ csv:
 
 Unknown field names, duplicates, and empty lists are rejected at startup
 with the list of available names.
+
+## Ignoring misread shots
+
+When the radar's launch sensor fails it reports an implausible launch angle
+instead of a measurement — observed live as exactly **115.0°** (any value
+outside the plausible golf range, NaN included, counts as not measured;
+same check the simulator bridge uses for its fallback). By default such
+shots are still forwarded everywhere, with the angle replaced by the low
+10° fallback.
+
+With `ignore_missing_launch_angle: true` those shots are **dropped**
+instead: they are still logged (with a warning naming the shot number),
+but not written to the CSV, not streamed over SSE, and not forwarded to
+the simulator. Everything else about the shot handshake is unaffected —
+sub-packet ACKs still complete, so the radar keeps measuring normally.
+Note the shot counter still counts dropped shots, so delivered shot
+numbers can skip (shot 3 dropped → next delivered shot is #4); the log
+shows exactly what was dropped and why.
+
+```yaml
+ignore_missing_launch_angle: true   # default: false
+```
 
 ## HTTP API server
 

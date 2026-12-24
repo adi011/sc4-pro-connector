@@ -128,6 +128,12 @@ poll_secs: 2.0
 # club messages can still change it mid-session (see sim.club_sync).
 club: null
 
+# Ignore shots the radar misread: when the launch sensor fails the radar
+# reports an implausible launch angle (115° sentinel). true = such shots are
+# logged but NOT exported (CSV), streamed (SSE) or forwarded to the sim;
+# false (default) = forward them with the low fallback angle (10°).
+ignore_missing_launch_angle: false
+
 # --- simulator bridge (GSPro Open Connect: TCP + newline-delimited JSON) ---
 
 sim:
@@ -235,6 +241,7 @@ struct Config {
     write_without_response: Option<bool>,
     poll_secs: Option<f64>,
     club: Option<String>,
+    ignore_missing_launch_angle: Option<bool>,
     sim: Option<SimConfig>,
     csv: Option<CsvConfig>,
     http: Option<HttpConfig>,
@@ -655,6 +662,20 @@ mod cfg_tests {
         assert_eq!(back.demo_shot, Some(false));
         assert_eq!(back.demo_count, Some(1));
         assert_eq!(back.sim_only, Some(false));
+        assert_eq!(back.ignore_missing_launch_angle, Some(false));
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ignore_missing_launch_angle_parses() {
+        let p = tmp("misread");
+        std::fs::write(&p, "ignore_missing_launch_angle: true\n").unwrap();
+        let (cfg, _) = load_config(&p).unwrap();
+        assert_eq!(cfg.ignore_missing_launch_angle, Some(true));
+        // Omitted -> None (resolved to false = off by default).
+        std::fs::write(&p, "club: 7i\n").unwrap();
+        let (cfg2, _) = load_config(&p).unwrap();
+        assert_eq!(cfg2.ignore_missing_launch_angle, None);
         std::fs::remove_file(&p).ok();
     }
 
@@ -1017,6 +1038,44 @@ async fn send_shot_ack(
 
 // --------------------------------------------------------------- frame handling
 
+/// True when the shot's launch angle was **not measured**: the radar reports
+/// an implausible value when the launch sensor fails (observed live: exactly
+/// 115.0°; NaN and anything outside the plausible golf range count too).
+/// Reuses the simulator bridge's plausibility check so "missing" and the
+/// fallback angle stay in sync — whatever the bridge would replace is a
+/// misread. Used by `ignore_missing_launch_angle`.
+fn launch_angle_missing(d: &protocol::ShotData) -> bool {
+    openconnect::sanitize_launch_angle(d.launch_angle_deg as f64).1
+}
+
+#[cfg(test)]
+mod misread_tests {
+    use super::*;
+
+    fn shot(vla: f32) -> protocol::ShotData {
+        protocol::ShotData {
+            launch_angle_deg: vla,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plausible_angles_are_not_misreads() {
+        assert!(!launch_angle_missing(&shot(12.1))); // screen-verified 7-iron
+        assert!(!launch_angle_missing(&shot(0.0)));
+        assert!(!launch_angle_missing(&shot(-5.0))); // plausible-range edge
+        assert!(!launch_angle_missing(&shot(60.0)));
+    }
+
+    #[test]
+    fn unmeasured_angles_are_misreads() {
+        assert!(launch_angle_missing(&shot(115.0))); // live sentinel (00 00 E6 42)
+        assert!(launch_angle_missing(&shot(60.5)));
+        assert!(launch_angle_missing(&shot(-5.5)));
+        assert!(launch_angle_missing(&shot(f32::NAN)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_frame(
     bytes: &[u8],
@@ -1031,6 +1090,7 @@ async fn process_frame(
     csv: Option<&mut CsvExport>,
     club_now: Option<u8>,
     http: Option<&Arc<httpserver::ServerState>>,
+    ignore_missing_launch: bool,
     log: &Logger,
 ) {
     let Some(frame) = protocol::parse_frame(bytes) else {
@@ -1058,27 +1118,39 @@ async fn process_frame(
         let completed = reasm.lock().unwrap().feed(idx, seq, bytes);
         if let Some((shot_no, idx2, data)) = completed {
             log.shot(&data.summary(shot_no, idx2));
-            // CSV export (if enabled) — before the bridge send moves `data`.
-            if let Some(csv) = csv {
-                if let Err(e) = csv.write_row(shot_no, &data, club_now) {
-                    log.warn(&format!("CSV export: row not written ({e:#})"));
-                }
-            }
-            // HTTP API (if enabled): count the shot and broadcast it to SSE
-            // subscribers — also before the bridge send moves `data`.
-            if let Some(h) = http {
-                h.shots.fetch_add(1, Ordering::Relaxed);
-                let _ = h.shots_tx.send(httpserver::shot_event_json(shot_no, &data, club_now));
-            }
-            // Forward the decoded shot to the simulator bridge (if enabled).
-            if let Some(tx) = bridge_tx {
-                match tx.try_send(openconnect::BridgeMsg::Shot(data)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        log.warn("Open Connect: bridge queue full — shot not forwarded");
+            // Misread filter: shots whose launch angle was not measured are
+            // logged (above) but, with ignore_missing_launch_angle, not
+            // exported/forwarded. The sub-packet ACK below still runs, so the
+            // device handshake is unaffected.
+            let misread = launch_angle_missing(&data);
+            if ignore_missing_launch && misread {
+                log.warn(&format!(
+                    "shot #{shot_no} ignored — launch angle not measured (misread); \
+                     not exported/forwarded (ignore_missing_launch_angle)"
+                ));
+            } else {
+                // CSV export (if enabled) — before the bridge send moves `data`.
+                if let Some(csv) = csv {
+                    if let Err(e) = csv.write_row(shot_no, &data, club_now) {
+                        log.warn(&format!("CSV export: row not written ({e:#})"));
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        log.warn("Open Connect: bridge closed — shot not forwarded");
+                }
+                // HTTP API (if enabled): count the shot and broadcast it to SSE
+                // subscribers — also before the bridge send moves `data`.
+                if let Some(h) = http {
+                    h.shots.fetch_add(1, Ordering::Relaxed);
+                    let _ = h.shots_tx.send(httpserver::shot_event_json(shot_no, &data, club_now));
+                }
+                // Forward the decoded shot to the simulator bridge (if enabled).
+                if let Some(tx) = bridge_tx {
+                    match tx.try_send(openconnect::BridgeMsg::Shot(data)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            log.warn("Open Connect: bridge queue full — shot not forwarded");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            log.warn("Open Connect: bridge closed — shot not forwarded");
+                        }
                     }
                 }
             }
@@ -1239,6 +1311,11 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    // Misread filter: drop shots whose launch angle was not measured
+    // (115° sentinel / implausible) instead of forwarding them with the
+    // low fallback angle. Off by default.
+    let ignore_missing_launch = cfg.ignore_missing_launch_angle.unwrap_or(false);
+
     // ---- CSV shot export settings (validated even when disabled, so typos
     // surface at startup) ----
     let csv_cfg = cfg.csv.unwrap_or_default();
@@ -1289,7 +1366,7 @@ async fn main() -> Result<()> {
         }
     ));
     log.info(&format!(
-        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} sim={} csv={} http={}",
+        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} misreads={} sim={} csv={} http={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         device,
@@ -1308,6 +1385,11 @@ async fn main() -> Result<()> {
         match club_id {
             Some(id) => protocol::club_name(id).to_string(),
             None => "off".to_string(),
+        },
+        if ignore_missing_launch {
+            "drop"
+        } else {
+            "fallback"
         },
         if sim_enabled {
             format!(
@@ -1623,7 +1705,8 @@ async fn main() -> Result<()> {
                         process_frame(
                             &vn.value, &target, &write_char, write_type,
                             ack_mode, &custom_reply, &reasm, &stats, &bridge_tx,
-                            csv_out.as_mut(), current_club, http_state.as_ref(), &log,
+                            csv_out.as_mut(), current_club, http_state.as_ref(),
+                            ignore_missing_launch, &log,
                         ).await;
                     }
                     None => {
