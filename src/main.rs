@@ -13,17 +13,17 @@
 //! Before running: close E6 Connect (BLE is single-connection), make sure the
 //! radar is on/advertising and paired in the OS.
 //!
-//! Settings live in a YAML config file (`sc4-capture.yaml`, created with
-//! defaults if missing); command-line flags override file values.
+//! Every setting lives in a YAML config file; the CLI takes exactly one
+//! optional argument — the config path (default `sc4-capture.yaml` in the
+//! current directory, created with commented defaults if missing):
 //!
-//!   sc4-capture                    # scan for "SC4PRO", auto-ACK (confirmed 20-byte format)
-//!   sc4-capture --club 5i          # also announce club selection (DeviceSetting 0x6F)
-//!   sc4-capture --sim muni         # forward shots to Muni Golf (Open Connect TCP/JSON)
-//!   sc4-capture --sim gspro        # forward shots to GSPro (127.0.0.1:921)
-//!   sc4-capture --config my.yaml   # use a different config file
-//!   sc4-capture --ack-mode 7byte   # A/B test: ACK without the reserved byte
-//!   sc4-capture --ack-mode off     # passive listener (reproduces the seq=1 stall)
-//!   sc4-capture --console-only     # no log file
+//!   sc4-capture                    # sc4-capture.yaml (created if missing)
+//!   sc4-capture my-config.yaml     # any other config file
+//!
+//! The config covers everything: radar device, ACK engine, logging, club,
+//! the simulator bridge (`sim:` section — enabled, host, port, device_id,
+//! retry_secs, club_sync) and the test modes (`demo_shot`, `demo_count`,
+//! `sim_only`). See DEFAULT_CONFIG_TEMPLATE for the full schema.
 
 mod openconnect;
 mod protocol;
@@ -32,7 +32,7 @@ use anyhow::{bail, Context, Result};
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use chrono::Local;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use futures::StreamExt;
 use serde::Deserialize;
 use std::io::Write;
@@ -48,123 +48,48 @@ const DEFAULT_LOG: &str = "live_test.log";
 
 // --------------------------------------------------------------------------- CLI
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AckMode {
     /// Confirmed 20-byte ACK (HCI-sniffed from E6 Connect 2026-12-19):
     /// 53 73 idx_lo idx_hi seq 00*13 45 cksum
-    #[value(name = "auto")]
     Auto,
     /// Legacy truncated 7-byte variant (pre-sniff hypothesis; device ignored
     /// it in live test #1 — kept only for A/B experiments)
-    #[value(name = "7byte")]
     SevenByte,
     /// No ACK at all (passive listener — device stalls after seq=1)
-    #[value(name = "off")]
     Off,
-    /// Send --reply-hex bytes verbatim for every shot sub-packet
-    #[value(name = "custom")]
+    /// Send the config's reply_hex bytes verbatim for every shot sub-packet
     Custom,
 }
 
 #[derive(Parser)]
 #[command(name = "sc4-capture", version, about)]
 struct Cli {
-    /// Config file (default: sc4-capture.yaml in the current directory;
-    /// created with defaults if missing). CLI flags override file values.
-    #[arg(long)]
+    /// Path to the YAML config file — every setting is read from it (values
+    /// it omits fall back to defaults). Default: sc4-capture.yaml in the
+    /// current directory, created with commented defaults if missing.
     config: Option<PathBuf>,
-
-    /// Device name substring or MAC address (colons/spaces optional)
-    #[arg(long)]
-    device: Option<String>,
-
-    /// ACK engine mode (auto|7byte|off|custom)
-    #[arg(long, value_enum)]
-    ack_mode: Option<AckMode>,
-
-    /// Raw hex bytes (whitespace allowed) sent verbatim per shot sub-packet;
-    /// only used with ack_mode custom
-    #[arg(long)]
-    reply_hex: Option<String>,
-
-    /// Log file path (default: live_test.log in the current directory)
-    #[arg(long)]
-    log: Option<PathBuf>,
-
-    /// Print to console only; do not write a log file
-    #[arg(long)]
-    console_only: bool,
-
-    /// Seconds to scan for the device before giving up
-    #[arg(long)]
-    scan_secs: Option<u64>,
-
-    /// Use write-without-response instead of write-with-response.
-    /// (E6 Connect uses write-WITH-response — that is the default here.)
-    #[arg(long)]
-    write_without_response: bool,
-
-    /// ShotReady (0x77) keep-alive interval in seconds; 0 disables it.
-    /// The device re-arms for the next shot only after a ShotReady frame —
-    /// E6 polls this every ~5 s. Live test #2: without it, shots after the
-    /// first produced nothing. Default 2 s; polls are skipped while a shot
-    /// handshake is in flight.
-    #[arg(long)]
-    poll_secs: Option<f64>,
-
-    /// Club to announce to the device on connect (DeviceSetting 0x6F,
-    /// HCI-verified against E6 2026-12-19). Accepts the full SC4 Pro bag:
-    /// driver, 3w-7w, 3h-7h (hybrid), 3i-9i, pw, gw, sw, lw, putter
-    /// (dashes/case optional). Sent once after subscribe; the device keeps
-    /// it until changed. E6 re-sends only on club change.
-    #[arg(long)]
-    club: Option<String>,
-
-    /// Forward decoded shots to a golf simulator over GSPro Open Connect
-    /// (TCP + newline-delimited JSON). Presets: muni (127.0.0.1:9210),
-    /// gspro (127.0.0.1:921), or a literal host:port. Overrides the config
-    /// file's sim settings — and re-enables the bridge if sim.enabled is
-    /// false there.
-    #[arg(long)]
-    sim: Option<String>,
-
-    /// DeviceID reported to the simulator (Open Connect DeviceID field)
-    #[arg(long)]
-    device_id: Option<String>,
-
-    /// Simulator reconnect interval in seconds while the connection is down
-    #[arg(long)]
-    sim_retry: Option<f64>,
-
-    /// Smoke test: send synthetic shots through the simulator bridge and
-    /// exit — no BLE/radar needed. Requires the sim bridge to be enabled.
-    #[arg(long)]
-    demo_shot: bool,
-
-    /// Number of synthetic shots for --demo-shot (default 1; they cycle
-    /// through 7-iron / driver / PW presets so they are distinguishable)
-    #[arg(long, default_value_t = 1)]
-    demo_count: u32,
-
-    /// Run the simulator bridge WITHOUT the radar: log club changes from
-    /// the simulator (including the DeviceSetting frame that would be
-    /// written) instead of capturing shots. For testing club sync when the
-    /// SC4 Pro is unavailable. Requires the sim bridge to be enabled.
-    #[arg(long)]
-    sim_only: bool,
 }
 
 // ---------------------------------------------------------------------- config
 
 const DEFAULT_CONFIG_FILE: &str = "sc4-capture.yaml";
 
+/// Simulator bridge defaults: Muni Golf listens on 127.0.0.1:9210 (GSPro on
+/// :921 — set `sim.port: 921` for it).
+const DEFAULT_SIM_HOST: &str = "127.0.0.1";
+const DEFAULT_SIM_PORT: u16 = 9210;
+
 /// Written verbatim when the config file does not exist yet. Keep it valid
 /// YAML and ASCII (it is shown to the user as the reference documentation).
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# sc4-capture configuration
 #
 # Every value is optional; what you see here are the defaults.
-# Command-line flags override this file (e.g. --sim gspro).
+# Run with:  sc4-capture [path/to/this-file.yaml]
+# (no argument = sc4-capture.yaml in the current directory)
 # Delete this file to get a fresh copy of the defaults.
+
+# --- radar ---
 
 # Radar device: name substring ("SC4PRO") or MAC address (colons/spaces optional)
 device: SC4PRO
@@ -192,30 +117,46 @@ poll_secs: 2.0
 # club messages can still change it mid-session (see sim.club_sync).
 club: null
 
-# GSPro Open Connect simulator bridge
+# --- simulator bridge (GSPro Open Connect: TCP + newline-delimited JSON) ---
+
 sim:
   # false = disable the bridge entirely (pure BLE capture)
   enabled: true
-  # muni (127.0.0.1:9210) | gspro (127.0.0.1:921) | host:port
-  target: muni
-  # optional port override, e.g. 9211 (overrides the target's port)
-  port: null
+  # Simulator server IP (or hostname). Muni Golf and GSPro both listen on
+  # this machine.
+  host: 127.0.0.1
+  # Simulator server port: Muni Golf = 9210 (default), GSPro = 921.
+  port: 9210
   # DeviceID string reported to the simulator
   device_id: SC4Pro Bridge 1.0
-  # reconnect interval (seconds) while the simulator is unreachable
+  # Reconnect interval (seconds) while the simulator is unreachable
   retry_secs: 5.0
-  # apply the simulator's club (201 player info) to the radar via
+  # Apply the simulator's club (201 player info) to the radar via
   # DeviceSetting writes; the full SC4 Pro enumeration is mapped
   # (DR, W3-W7, H3-H7, I3-I9, PW, GW, SW, LW, PT) — only W2/H2/I1/I2
   # have no device equivalent
   club_sync: true
+
+# --- test modes (no radar needed; both require sim.enabled) ---
+
+# true = send synthetic shots through the simulator bridge and exit
+# (smoke test; demo_count shots, 15 s apart so Muni's per-shot "not ready"
+# cooldown doesn't drop any)
+demo_shot: false
+demo_count: 1
+
+# true = run the simulator bridge WITHOUT the radar: log club changes from
+# the simulator (including the DeviceSetting frame that would be written)
+# instead of capturing shots — club-sync testing when the SC4 Pro is
+# unavailable
+sim_only: false
 "#;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SimConfig {
     enabled: Option<bool>,
-    target: Option<String>,
+    host: Option<String>,
     port: Option<u16>,
     device_id: Option<String>,
     retry_secs: Option<f64>,
@@ -235,6 +176,9 @@ struct Config {
     poll_secs: Option<f64>,
     club: Option<String>,
     sim: Option<SimConfig>,
+    demo_shot: Option<bool>,
+    demo_count: Option<u32>,
+    sim_only: Option<bool>,
 }
 
 /// Load the config file. Missing file -> write the defaults template and
@@ -276,14 +220,14 @@ fn parse_ack_mode(s: &str) -> Result<AckMode> {
     }
 }
 
-/// Replace the port of a resolved `host:port` target (config `sim.port`).
-fn apply_port_override(addr: &str, port: u16) -> Result<String> {
-    let (host, _) = addr
-        .rsplit_once(':')
-        .context("sim target must be host:port for a port override")?;
+/// Build the simulator `host:port` address from the config. Defaults:
+/// 127.0.0.1:9210 (Muni Golf); GSPro listens on port 921.
+fn resolve_sim_addr(sim: &SimConfig) -> Result<String> {
+    let host = sim.host.as_deref().unwrap_or(DEFAULT_SIM_HOST).trim();
     if host.is_empty() {
-        bail!("invalid host in sim target '{addr}'");
+        bail!("sim.host must not be empty");
     }
+    let port = sim.port.unwrap_or(DEFAULT_SIM_PORT);
     Ok(format!("{host}:{port}"))
 }
 
@@ -380,10 +324,14 @@ mod cfg_tests {
         assert_eq!(back.scan_secs, Some(20));
         let sim = back.sim.unwrap();
         assert_eq!(sim.enabled, Some(true));
-        assert_eq!(sim.target.as_deref(), Some("muni"));
+        assert_eq!(sim.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(sim.port, Some(9210));
         assert_eq!(sim.device_id.as_deref(), Some("SC4Pro Bridge 1.0"));
         assert_eq!(sim.retry_secs, Some(5.0));
         assert_eq!(sim.club_sync, Some(true));
+        assert_eq!(back.demo_shot, Some(false));
+        assert_eq!(back.demo_count, Some(1));
+        assert_eq!(back.sim_only, Some(false));
         std::fs::remove_file(&p).ok();
     }
 
@@ -420,10 +368,34 @@ mod cfg_tests {
     }
 
     #[test]
-    fn port_override_replaces_target_port() {
-        assert_eq!(apply_port_override("127.0.0.1:9210", 9310).unwrap(), "127.0.0.1:9310");
-        assert_eq!(apply_port_override("gspro.local:921", 1234).unwrap(), "gspro.local:1234");
-        assert!(apply_port_override("nocolon", 1).is_err());
+    fn sim_addr_defaults_and_overrides() {
+        // Defaults: Muni Golf on 127.0.0.1:9210.
+        assert_eq!(resolve_sim_addr(&SimConfig::default()).unwrap(), "127.0.0.1:9210");
+        // GSPro = same host, port 921; custom hosts work too.
+        let gspro = SimConfig { port: Some(921), ..Default::default() };
+        assert_eq!(resolve_sim_addr(&gspro).unwrap(), "127.0.0.1:921");
+        let custom = SimConfig {
+            host: Some("10.0.0.5".into()),
+            port: Some(3111),
+            ..Default::default()
+        };
+        assert_eq!(resolve_sim_addr(&custom).unwrap(), "10.0.0.5:3111");
+        // Empty/whitespace host is rejected.
+        let bad = SimConfig { host: Some("   ".into()), ..Default::default() };
+        assert!(resolve_sim_addr(&bad).is_err());
+    }
+
+    #[test]
+    fn old_target_key_is_rejected_with_clear_error() {
+        // v0.5.x configs used sim.target; the v0.6 schema is host+port.
+        // deny_unknown_fields must point at the offending key.
+        let p = tmp("old-target");
+        std::fs::write(&p, "sim:\n  target: muni\n").unwrap();
+        let err = load_config(&p).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid YAML"), "got: {msg}");
+        assert!(msg.contains("target"), "got: {msg}");
+        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -712,7 +684,7 @@ async fn apply_sim_club(
     }
 }
 
-/// Club-change handler for `--sim-only` mode: same dedup/mapping as
+/// Club-change handler for `sim_only` mode: same dedup/mapping as
 /// [`apply_sim_club`], but logs the DeviceSetting frame instead of writing
 /// it (no radar connected).
 fn sim_only_club_change(
@@ -750,65 +722,48 @@ fn sim_only_club_change(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // ---- effective settings: CLI flag > config file > built-in default ----
+    // ---- effective settings: config file > built-in default ----
     let config_path = cli
         .config
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
     let (cfg, config_created) = load_config(&config_path)?;
 
-    let device = cli
-        .device
-        .clone()
-        .or_else(|| cfg.device.clone())
-        .unwrap_or_else(|| "SC4PRO".to_string());
+    let device = cfg.device.clone().unwrap_or_else(|| "SC4PRO".to_string());
 
-    let ack_mode = match cli.ack_mode {
-        Some(m) => m,
-        None => match cfg.ack_mode.as_deref() {
-            Some(s) => parse_ack_mode(s)?,
-            None => AckMode::Auto,
-        },
+    let ack_mode = match cfg.ack_mode.as_deref() {
+        Some(s) => parse_ack_mode(s)?,
+        None => AckMode::Auto,
     };
 
     let custom_reply = match ack_mode {
-        AckMode::Custom => {
-            match cli
-                .reply_hex
-                .clone()
-                .or_else(|| cfg.reply_hex.clone())
-                .and_then(|s| parse_hex(&s))
-            {
-                Some(b) => {
-                    println!("custom reply ({} bytes): {}", b.len(), hexdump(&b));
-                    Some(b)
-                }
-                None => bail!(
-                    "ack-mode custom requires a valid reply_hex (--reply-hex or config file)"
-                ),
+        AckMode::Custom => match cfg.reply_hex.as_deref().and_then(parse_hex) {
+            Some(b) => {
+                println!("custom reply ({} bytes): {}", b.len(), hexdump(&b));
+                Some(b)
             }
-        }
+            None => bail!("ack_mode custom requires a valid reply_hex in the config file"),
+        },
         _ => None,
     };
 
-    let console_only = cli.console_only || cfg.console_only.unwrap_or(false);
+    let console_only = cfg.console_only.unwrap_or(false);
     let log_path = if console_only {
         None
     } else {
         Some(
-            cli.log
+            cfg.log
                 .clone()
-                .or_else(|| cfg.log.clone().map(PathBuf::from))
+                .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_LOG)),
         )
     };
-    let scan_secs = cli.scan_secs.or(cfg.scan_secs).unwrap_or(20);
-    let write_without_response =
-        cli.write_without_response || cfg.write_without_response.unwrap_or(false);
-    let poll_secs = cli.poll_secs.or(cfg.poll_secs).unwrap_or(2.0);
+    let scan_secs = cfg.scan_secs.unwrap_or(20);
+    let write_without_response = cfg.write_without_response.unwrap_or(false);
+    let poll_secs = cfg.poll_secs.unwrap_or(2.0);
 
     // Resolve the club early so a typo fails before the scan, not after connect.
-    let club_id = match cli.club.clone().or_else(|| cfg.club.clone()).as_deref() {
+    let club_id = match cfg.club.as_deref() {
         Some(name) => match protocol::club_from_name(name) {
             Some(id) => Some(id),
             None => bail!(
@@ -821,33 +776,24 @@ async fn main() -> Result<()> {
 
     // ---- simulator bridge settings ----
     let sim_cfg = cfg.sim.unwrap_or_default();
-    let (sim_enabled, sim_addr) = if cli.sim.is_some() || sim_cfg.enabled.unwrap_or(true) {
-        let spec = cli
-            .sim
-            .clone()
-            .or_else(|| sim_cfg.target.clone())
-            .unwrap_or_else(|| "muni".to_string());
-        let base = openconnect::resolve_target(&spec)?;
-        let addr = match sim_cfg.port {
-            Some(p) => apply_port_override(&base, p)?,
-            None => base,
-        };
-        (true, addr)
-    } else {
-        (false, String::new())
-    };
-    let device_id = cli
+    let sim_enabled = sim_cfg.enabled.unwrap_or(true);
+    let sim_addr = resolve_sim_addr(&sim_cfg)?;
+    let device_id = sim_cfg
         .device_id
         .clone()
-        .or_else(|| sim_cfg.device_id.clone())
         .unwrap_or_else(|| openconnect::DEFAULT_DEVICE_ID.to_string());
-    let sim_retry_secs = cli.sim_retry.or(sim_cfg.retry_secs).unwrap_or(5.0);
+    let sim_retry_secs = sim_cfg.retry_secs.unwrap_or(5.0);
     let club_sync = sim_cfg.club_sync.unwrap_or(true);
-    if cli.demo_shot && !sim_enabled {
-        bail!("--demo-shot requires the simulator bridge (sim.enabled or --sim)");
+
+    // ---- test modes ----
+    let demo_shot = cfg.demo_shot.unwrap_or(false);
+    let demo_count = cfg.demo_count.unwrap_or(1);
+    let sim_only = cfg.sim_only.unwrap_or(false);
+    if demo_shot && !sim_enabled {
+        bail!("demo_shot requires the simulator bridge (sim.enabled: true)");
     }
-    if cli.sim_only && !sim_enabled {
-        bail!("--sim-only requires the simulator bridge (sim.enabled or --sim)");
+    if sim_only && !sim_enabled {
+        bail!("sim_only requires the simulator bridge (sim.enabled: true)");
     }
 
     let log = Arc::new(Logger::new(log_path)?);
@@ -909,7 +855,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    if cli.demo_shot {
+    if demo_shot {
         // Smoke test: synthetic shots through the bridge — validates the
         // simulator path without radar or BLE.
         //
@@ -924,10 +870,10 @@ async fn main() -> Result<()> {
         let tx = bridge_tx.as_ref().unwrap();
         log.info(&format!(
             "demo mode: sending {} synthetic shot(s) through the simulator bridge ({:.0}s apart) ...",
-            cli.demo_count,
+            demo_count,
             DEMO_SPACING.as_secs_f64()
         ));
-        for i in 0..cli.demo_count {
+        for i in 0..demo_count {
             if tx
                 .send(openconnect::BridgeMsg::Shot(
                     openconnect::demo_shot_data_variant(i),
@@ -937,7 +883,7 @@ async fn main() -> Result<()> {
             {
                 bail!("bridge channel closed");
             }
-            if i + 1 < cli.demo_count {
+            if i + 1 < demo_count {
                 tokio::time::sleep(DEMO_SPACING).await;
             }
         }
@@ -967,7 +913,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if cli.sim_only {
+    if sim_only {
         // Sim-only mode: no BLE/radar. Run the bridge and watch for club
         // changes from the simulator, logging the DeviceSetting frame that
         // WOULD be written — for testing club sync without the SC4 Pro.
@@ -1167,7 +1113,7 @@ async fn main() -> Result<()> {
                         last_stale_key = Some(key);
                         log.warn(&format!(
                             "shot idx={idx} stalled: {got}/6 sub-packets, oldest {:.1}s old — \
-                             device is waiting for an ACK it likes (check --ack-mode)",
+                             device is waiting for an ACK it likes (check ack_mode in the config)",
                             age.as_secs_f64()
                         ));
                     }

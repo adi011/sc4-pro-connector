@@ -7,15 +7,16 @@ and feed it into golf simulators.
 Target simulator integration: the **GSPro Open Connect v1** protocol (TCP +
 JSON) — the de-facto open standard for launch-monitor → sim integrations.
 Works with GSPro, Muni Golf (live-validated), OpenGolfSim, or any
-Open Connect-compatible simulator via `--sim host:port`.
+Open Connect-compatible simulator via `sim.host`/`sim.port` in the config
+file.
 
 ## Status
 
 | Phase | State |
 |---|---|
 | Protocol reverse-engineering (framing, checksum, ACK, re-arm, club select) | ✅ done — wire format summarized below |
-| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.5.0 — live-validated on hardware |
-| Simulator connector (Open Connect TCP/JSON) | ✅ v0.5.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
+| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.6.0 — live-validated on hardware |
+| Simulator connector (Open Connect TCP/JSON) | ✅ v0.6.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
 
 ## What the radar speaks (short version)
 
@@ -54,39 +55,60 @@ needs GNU `dlltool` on PATH (see `capture/build.ps1`). Linux builds with stock
 
 ## Usage
 
+The CLI takes exactly **one optional argument — the config file path**. Every
+setting is read from that YAML (values it omits fall back to defaults):
+
 ```sh
 # close E6/simulator first — BLE is single-connection
-sc4-capture                  # scan, connect, capture shots → live_test.log
-sc4-capture --club 5i        # also announce club selection to the device
-sc4-capture --poll-secs 5    # ShotReady re-arm cadence (default 2 s)
+sc4-capture                    # sc4-capture.yaml in the current directory
+                               # (created with commented defaults if missing)
+sc4-capture my-config.yaml     # any other config file
+```
 
-# forward shots to a simulator (GSPro Open Connect TCP/JSON):
-sc4-capture --sim muni       # Muni Golf  (127.0.0.1:9210)
-sc4-capture --sim gspro      # GSPro      (127.0.0.1:921)
-sc4-capture --sim 10.0.0.5:9210 --device-id "My LM"   # custom target
+Example `my-config.yaml` — announce the 7-iron and forward shots to Muni:
 
-# simulator smoke test without radar/BLE (synthetic shots with varying
-# ball flight — 7i/driver/PW shapes, 15 s apart so Muni's per-shot
-# "not ready" cooldown doesn't drop any; Muni renders them with the
-# club YOU selected in its UI — shot messages carry no club field):
-sc4-capture --sim muni --demo-shot --demo-count 3
+```yaml
+club: 7i
+sim:
+  enabled: true
+  host: 127.0.0.1     # simulator server IP (default)
+  port: 9210          # Muni Golf default (GSPro listens on 921)
+```
+
+Test modes (no radar/BLE needed, both require `sim.enabled: true`):
+
+```yaml
+demo_shot: true       # synthetic shots through the bridge, then exit
+demo_count: 3         # 15 s apart so Muni's "not ready" cooldown drops none
+sim_only: false       # run the bridge without radar; log sim club changes
 ```
 
 ## Configuration file
 
-Settings live in `sc4-capture.yaml` (created with commented defaults on the
-first run; `--config <path>` to use another file). Command-line flags
-override file values. Everything the CLI offers is configurable there,
-including the simulator bridge:
+All settings live in the YAML config (default `sc4-capture.yaml`, created with
+commented defaults on the first run; pass any other path as the argument).
+The full schema, with every default, is in that template. Key groups:
 
 ```yaml
+device: SC4PRO        # radar name substring or MAC
+ack_mode: auto        # auto | 7byte | off | custom (custom needs reply_hex)
+log: live_test.log    # console_only: true disables file logging
+scan_secs: 20
+write_without_response: false
+poll_secs: 2.0        # ShotReady re-arm cadence; 0 disables
+club: null            # driver, 3w-7w, 3h-7h, 3i-9i, pw, gw, sw, lw, putter
+
 sim:
   enabled: true        # false = disable Open Connect entirely
-  target: muni         # muni | gspro | host:port
-  port: null           # optional port override (e.g. 9211)
+  host: 127.0.0.1      # simulator server IP (or hostname)
+  port: 9210           # Muni = 9210 (default), GSPro = 921
   device_id: SC4Pro Bridge 1.0
-  retry_secs: 5.0
+  retry_secs: 5.0      # reconnect interval while unreachable
   club_sync: true      # apply the sim's club to the radar (see below)
+
+demo_shot: false       # test modes (need sim.enabled)
+demo_count: 1
+sim_only: false
 ```
 
 ## Simulator bridge (Open Connect)
@@ -103,7 +125,7 @@ follows the official v1 spec end-to-end (shot format, ready/heartbeat, `201`
 player info incl. the standard club vocabulary), so it is **not Muni-specific**
 — Muni is just the sim that was live-validated. Other Open Connect servers
 work the same way, e.g. OpenGolfSim's Developer API (TCP 3111):
-`--sim 127.0.0.1:3111`.
+`sim: { host: 127.0.0.1, port: 3111 }`.
 
 **Club sync:** the simulator pushes `Code:201` player-information messages
 whenever the club changes in its UI. With `sim.club_sync: true` (default),

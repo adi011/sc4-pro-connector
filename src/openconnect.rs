@@ -9,9 +9,9 @@
 //!
 //! The bridge implements the official v1 spec (shot JSON, ready/heartbeat,
 //! `201` player info with the standard club vocabulary), so it is not
-//! sim-specific: `muni`/`gspro` are just port presets, and any Open Connect
-//! server works via `--sim host:port` (e.g. OpenGolfSim's Developer API on
-//! :3111).
+//! sim-specific: the config file's `sim.host`/`sim.port` select the server
+//! (Muni: 9210, GSPro: 921 — defaults in `sc4-capture.yaml`), and any Open
+//! Connect server works (e.g. OpenGolfSim's Developer API on :3111).
 //!
 //! Wire behavior (probe-verified against Muni Golf, 2026-12-19):
 //! - one JSON object per line (`\n` terminated);
@@ -25,7 +25,7 @@
 //! (ready+shot in the same ms) during testing on 2026-12-19. As a
 //! precaution the bridge spaces ready→first-shot by 300 ms. Live-validated
 //! the same day: Muni showed the bridge connected and rendered the demo
-//! shot. If Muni misbehaves, try `--sim-retry 10` (it is a single-connection
+//! shot. If Muni misbehaves, try `sim.retry_secs: 10` (it is a single-connection
 //! server).
 //!
 //! Units expected by Open Connect: **speeds mph, distances yards, spin rpm,
@@ -34,7 +34,7 @@
 //! identical to the SC4 Pro's launchDirection/sideSpin signs, so those pass
 //! through unchanged.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,25 +77,6 @@ pub const DEFAULT_DEVICE_ID: &str = "SC4Pro Bridge 1.0";
 /// Heartbeat cadence for the simulator connection (Open Connect allows
 /// heartbeats; keeps idle connections alive and proves the link is up).
 const HEARTBEAT_SECS: u64 = 30;
-
-/// Resolve `--sim` target: named presets or a literal `host:port`.
-pub fn resolve_target(spec: &str) -> Result<String> {
-    match spec.to_ascii_lowercase().as_str() {
-        "muni" | "munigolf" => Ok("127.0.0.1:9210".to_string()),
-        "gspro" => Ok("127.0.0.1:921".to_string()),
-        other => {
-            // Validate host:port shape early (parse check only; resolution
-            // happens at connect time so DNS names also work).
-            let (h, p) = other
-                .rsplit_once(':')
-                .context("--sim custom target must be host:port (e.g. 127.0.0.1:9210)")?;
-            if h.is_empty() || p.is_empty() || p.parse::<u16>().is_err() {
-                bail!("invalid host:port in --sim '{spec}'");
-            }
-            Ok(other.to_string())
-        }
-    }
-}
 
 fn round(v: f64, places: u32) -> f64 {
     let f = 10f64.powi(places as i32);
@@ -774,16 +755,6 @@ mod tests {
         let mut buf2 = String::new();
         extract_objects(&mut buf2, &log, &None);
         assert!(buf2.is_empty());
-    }
-
-    #[test]
-    fn target_resolution() {
-        assert_eq!(resolve_target("muni").unwrap(), "127.0.0.1:9210");
-        assert_eq!(resolve_target("MuniGolf").unwrap(), "127.0.0.1:9210");
-        assert_eq!(resolve_target("gspro").unwrap(), "127.0.0.1:921");
-        assert_eq!(resolve_target("192.168.1.50:9210").unwrap(), "192.168.1.50:9210");
-        assert!(resolve_target("nonsense").is_err());
-        assert!(resolve_target("host:0").is_err() || resolve_target("host:99999").is_err());
     }
 
     #[test]
