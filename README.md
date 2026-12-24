@@ -1,150 +1,175 @@
-# SC4 Pro → Simulator Bridge
+# sc4-capture
 
-Bluetooth LE bridge for the **Voice Caddie SC4 Pro** golf radar: capture shot
-data over BLE (two-way, overcoming the device's per-sub-packet ACK handshake)
-and feed it into golf simulators.
+Send shots from your **Voice Caddie SC4 Pro** golf radar to a golf simulator,
+a CSV file, or your own app — over Bluetooth.
 
-Target simulator integration: the **GSPro Open Connect v1** protocol (TCP +
-JSON) — the de-facto open standard for launch-monitor → sim integrations.
-Works with GSPro, Muni Golf (live-validated), OpenGolfSim, or any
-Open Connect-compatible simulator via `sim.host`/`sim.port` in the config
-file.
+Hit shots with the radar and the tool captures them live, then forwards them
+to wherever you configure: your simulator (Muni Golf, GSPro, or anything
+speaking the Open Connect protocol), a CSV spreadsheet, or a small HTTP API
+for dashboards and custom apps. One YAML config file decides where shots go —
+any combination works at once. The ready-made configs in
+[`configs/`](configs/) cover the common setups.
 
-## Status
+> **Unofficial project — not endorsed by the device manufacturer.** This tool
+> is independent and is **not endorsed by, affiliated with, or supported by
+> Voice Caddie** or any other radar manufacturer. All product names and
+> trademarks belong to their respective owners. Use at your own risk.
 
-| Phase | State |
-|---|---|
-| Protocol reverse-engineering (framing, checksum, ACK, re-arm, club select) | ✅ done — wire format summarized below |
-| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.9.0 — live-validated on hardware |
-| Simulator connector (Open Connect TCP/JSON) | ✅ v0.9.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
-| HTTP API server (status / SSE shots / club select) | ✅ v0.9.0 — optional, off by default |
+## Features
 
-## What the radar speaks (short version)
+- Captures every shot from the SC4 Pro radar over Bluetooth LE: ball speed,
+  club (swing) speed, launch angle, launch direction, carry, apex, spin,
+  attack angle, club path
+- **Simulator mode** — forwards shots to Muni Golf, GSPro or any Open Connect
+  simulator; keeps the radar's club in sync with the club you select in the
+  simulator
+- **CSV mode** — appends every shot as a row to a spreadsheet file
+- **Server mode** — serves status and a live shot stream over HTTP (JSON +
+  Server-Sent Events), plus a club-selection endpoint
+- All three can run at the same time (e.g. simulator **and** CSV)
+- Handles the radar's occasional misreads gracefully
+  ([see below](#misread-shots))
+- Cross-platform: a single binary for Windows and Linux
+- Everything is also written to a log file you can inspect
 
-- Proprietary "swingdevice" BLE service (`50340001-…`), NOT Nordic UART.
-- Frames both directions: `53 <cmd> <payload…> 45 <checksum>` — fixed 20-byte
-  frames; checksum = sum of all bytes including checksum ≡ 0 (mod 256).
-- A shot = 6 sub-packets (cmd `0x73`, seq 1..6); the device **waits for a host
-  ACK after each** (`53 73 idx seq 00×13 45 ck`, write-with-response).
-- The device re-arms between shots only after a **ShotReady** (`0x77`) frame.
-- Club selection = **DeviceSetting** (`0x6F`) write with a club byte at
-  payload[13] (driver=0x00 … sw=0x14; full table in PROTOCOL.md).
+## Requirements
 
-All findings are HCI-sniff-validated against E6 Connect traffic. The full
-wire-format documentation lives in the private reverse-engineering workspace
-(`analysis/PROTOCOL.md`, not part of this repository).
+- A **Voice Caddie SC4 Pro** radar
+- **Windows** (prebuilt binaries on this repository's Releases page) or
+  **Linux** (build from source — see below)
+- For simulator mode: a simulator that speaks **Open Connect**
+  (Muni Golf, GSPro, …)
 
-## Repository layout
+## Quick start
+
+1. **Pair the radar** in your OS Bluetooth settings. The radar shows a
+   6-digit PIN on its screen.
+2. **Close any other app that uses the radar** — E6 Connect, the Voice Caddie
+   app, etc. Bluetooth allows only one connection at a time.
+3. **Get the tool** — download `sc4-capture.exe` from the Releases page
+   (Windows), or build from source (see below).
+4. **Run it:**
+
+   ```
+   sc4-capture.exe
+   ```
+
+   The first run creates a commented `sc4-capture.yaml` with every option and
+   its default — edit it, run again. By default the tool looks for the radar
+   and forwards shots to Muni Golf; for other setups use one of the
+   [ready-made configs](#ready-made-configs).
+5. Hit shots. Each completed shot is printed in the console (and written to
+   `live_test.log`) and sent wherever your config says.
+
+Stop with **Ctrl+C**.
+
+## Ready-made configs
+
+The [`configs/`](configs/) folder contains ready-to-run setups:
+
+| Config | Scenario | What it does |
+|---|---|---|
+| [`configs/muni.yaml`](configs/muni.yaml) | Play in Muni Golf | Forwards every shot to Muni Golf (`127.0.0.1:9210`) |
+| [`configs/csv.yaml`](configs/csv.yaml) | Log shots | Appends every shot to `shots.csv` |
+| [`configs/server.yaml`](configs/server.yaml) | HTTP API | Serves shots and status on `127.0.0.1:8080` |
+
+Run one from the folder containing `configs/`:
 
 ```
-src/main.rs        BLE capture loop, ACK engine, shot reassembly/decode, club select, CLI
-src/openconnect.rs GSPro Open Connect TCP/JSON simulator bridge
-src/httpserver.rs  optional HTTP API server (status, SSE shots, club select)
-src/protocol.rs    framing, checksums, command frames, club mapping (+ unit tests)
-build.ps1          Windows build script (GNU toolchain + dlltool bootstrap)
+sc4-capture.exe configs/muni.yaml
 ```
 
-## Building `sc4-capture`
+…or copy the file next to `sc4-capture.exe` and run `sc4-capture.exe muni.yaml`.
+The scenarios are starting points — all options can be combined in a single
+file (e.g. simulator **and** CSV).
 
-```sh
-cargo build --release
-```
+**Using GSPro?** Take `muni.yaml` and change `sim.port` to `921`.
 
-Windows note: this machine builds with the GNU toolchain
-(`rustup run stable-x86_64-pc-windows-gnu cargo build --release`); `btleplug`
-needs GNU `dlltool` on PATH (see `capture/build.ps1`). Linux builds with stock
-`cargo` (BlueZ backend).
+## Configuration
 
-## Usage
-
-The CLI takes exactly **one optional argument — the config file path**. Every
-setting is read from that YAML (values it omits fall back to defaults):
-
-```sh
-# close E6/simulator first — BLE is single-connection
-sc4-capture                    # sc4-capture.yaml in the current directory
-                               # (created with commented defaults if missing)
-sc4-capture my-config.yaml     # any other config file
-```
-
-Example `my-config.yaml` — announce the 7-iron and forward shots to Muni:
+Every setting lives in one YAML file. Omitted values fall back to defaults;
+unknown keys are rejected with a clear error at startup. Delete
+`sc4-capture.yaml` to get a fresh copy of the defaults.
 
 ```yaml
-club: 7i
+# --- radar ---
+device: SC4PRO                    # radar name substring, or its MAC address
+scan_secs: 20                     # how long to look for the radar
+club: null                        # club announced on connect (see below);
+                                  # null = keep whatever the radar has
+log: live_test.log                # log file; console_only: true → console only
+
+# --- simulator (Open Connect) ---
 sim:
-  enabled: true
-  host: 127.0.0.1     # simulator server IP (default)
-  port: 9210          # Muni Golf default (GSPro listens on 921)
-```
+  enabled: true                   # false = don't send shots to a simulator
+  host: 127.0.0.1                 # simulator address
+  port: 9210                      # Muni Golf = 9210, GSPro = 921
+  device_id: SC4Pro Bridge 1.0    # name reported to the simulator
+  retry_secs: 5.0                 # reconnect interval while unreachable
+  club_sync: true                 # tell the radar which club the simulator
+                                  # selected
 
-Test modes (no radar/BLE needed, both require `sim.enabled: true`):
-
-```yaml
-demo_shot: true       # synthetic shots through the bridge, then exit
-demo_count: 3         # 15 s apart so Muni's "not ready" cooldown drops none
-sim_only: false       # run the bridge without radar; log sim club changes
-```
-
-## Configuration file
-
-All settings live in the YAML config (default `sc4-capture.yaml`, created with
-commented defaults on the first run; pass any other path as the argument).
-The full schema, with every default, is in that template. Key groups:
-
-```yaml
-device: SC4PRO        # radar name substring or MAC
-ack_mode: auto        # auto | 7byte | off | custom (custom needs reply_hex)
-log: live_test.log    # console_only: true disables file logging
-scan_secs: 20
-write_without_response: false
-poll_secs: 2.0        # ShotReady re-arm cadence; 0 disables
-club: null            # driver, 3w-7w, 3h-7h, 3i-9i, pw, gw, sw, lw, putter
-ignore_missing_launch_angle: false  # drop misread shots (see below)
-fallback_launch_angle_deg: 10.0     # angle assumed for misread shots (-5..60)
-
-sim:
-  enabled: true        # false = disable Open Connect entirely
-  host: 127.0.0.1      # simulator server IP (or hostname)
-  port: 9210           # Muni = 9210 (default), GSPro = 921
-  device_id: SC4Pro Bridge 1.0
-  retry_secs: 5.0      # reconnect interval while unreachable
-  club_sync: true      # apply the sim's club to the radar (see below)
-
+# --- CSV logging ---
 csv:
-  enabled: false       # true = export every shot as a CSV row
-  file: shots.csv      # appended; use {timestamp} for a per-session file
-  fields: all          # or an explicit list (see below)
+  enabled: false                  # true = write every shot as a row
+  file: shots.csv                 # rows append across sessions;
+                                  # shots-{timestamp}.csv → one file per session
+  fields: all                     # or a list: [shot, time, club, ball_speed, ...]
 
+# --- HTTP API ---
 http:
-  enabled: false       # true = HTTP API server (see below)
-  host: 127.0.0.1      # 0.0.0.0 to expose on the LAN
+  enabled: false                  # true = run the HTTP server
+  host: 127.0.0.1                 # 0.0.0.0 to expose on the LAN
   port: 8080
 
-demo_shot: false       # test modes (need sim.enabled)
-demo_count: 1
-sim_only: false
+# --- shot handling ---
+fallback_launch_angle_deg: 10.0   # launch angle assumed when the radar didn't
+                                  # measure one (see Misread shots)
+ignore_missing_launch_angle: false # true = drop such shots instead of guessing
+
+# --- test modes (require sim.enabled) ---
+demo_shot: false                  # send synthetic shots — checks the
+demo_count: 1                     # simulator connection without a radar
+sim_only: false                   # run the simulator bridge without the radar
 ```
 
-## CSV shot export
+The auto-created file also contains a few advanced/experimental keys
+(`ack_mode`, `reply_hex`, `write_without_response`, `poll_secs`) — leave
+those at their defaults.
 
-Optional (off by default). With `csv.enabled: true`, every completed radar
-shot is appended as one row to `csv.file` (default `shots.csv`). Rows are
-**appended**, not overwritten: the header is written once (when the file is
-new/empty) and each session adds rows to the same file. Put `{timestamp}`
-in the name for a separate file per session, e.g.
-`shots-{timestamp}.csv` → `shots-2026-12-24_130956.csv`. `csv.fields`
-selects the columns — `all` (default) or an explicit list; speeds export in
-**mph**, distances in **yards**, angles in degrees, spin in rpm:
+**Club names** (for `club` and `PUT /club`): `driver`, `3w`–`7w`,
+`3h`–`7h` (hybrids), `3i`–`9i`, `pw`, `gw`, `sw`, `lw`, `putter`.
 
-| field | column | notes |
+## Usage examples
+
+### Play in Muni Golf
+
+1. Start Muni Golf.
+2. Run `sc4-capture.exe configs/muni.yaml` (with E6 Connect closed — see
+   [Quick start](#quick-start)).
+3. Hit shots — they appear in Muni with the ball flight for your club.
+
+With `sim.club_sync: true`, selecting a club in the simulator updates the
+radar, so shots are measured for the club you actually used.
+
+### Log shots to CSV
+
+```
+sc4-capture.exe configs/csv.yaml
+```
+
+Every shot appends a row to `shots.csv` — speeds in **mph**, distances in
+**yards**, angles in degrees, spin in rpm:
+
+| Field (`csv.fields`) | Column | Notes |
 |---|---|---|
 | `shot` | shot | session shot number |
 | `time` | time | completion time (local) |
-| `club` | club | club selected at shot time (empty if none) |
+| `club` | club | club selected at shot time |
 | `ball_speed` | ball_speed_mph | |
 | `club_speed` | club_speed_mph | swing speed |
 | `smash` | smash_factor | derived: ball / club speed |
-| `launch_angle` | launch_angle_deg | as forwarded to the sim (misread sentinel → configured fallback) |
+| `launch_angle` | launch_angle_deg | |
 | `launch_direction` | launch_direction_deg | + right / − left |
 | `carry` | carry_yd | |
 | `apex` | apex_yd | |
@@ -154,150 +179,93 @@ selects the columns — `all` (default) or an explicit list; speeds export in
 | `attack_angle` | attack_angle_deg | |
 | `club_path` | club_path_deg | |
 
-Example — carry + speeds only:
+Pick columns with an explicit list, e.g.
+`fields: [shot, time, club, ball_speed, club_speed, smash, carry]`.
 
-```yaml
-csv:
-  enabled: true
-  fields: [shot, time, club, ball_speed, club_speed, smash, carry]
+### Watch shots from your own app (HTTP API)
+
 ```
-
-Unknown field names, duplicates, and empty lists are rejected at startup
-with the list of available names.
-
-## Misread shots: fallback angle and drop option
-
-When the radar's launch sensor fails it reports an implausible launch angle
-instead of a measurement — observed live as exactly **115.0°** (any value
-outside the plausible golf range, NaN included, counts as not measured;
-same check the simulator bridge uses for its fallback). By default such
-shots are still forwarded everywhere, with the angle replaced by a
-fallback.
-
-**`fallback_launch_angle_deg`** (default `10.0`) chooses that assumed
-angle — used for the CSV export, the SSE stream and the simulator bridge
-alike. The low default reflects observed misreads skewing low; raise it if
-your misreads should assume a different launch. The value must itself be a
-plausible angle (−5..60°, validated at startup) — an implausible
-"fallback" would just re-inject the misread sentinel.
-
-```yaml
-fallback_launch_angle_deg: 15.0    # default: 10.0
+sc4-capture.exe configs/server.yaml
 ```
-
-**`ignore_missing_launch_angle`** (default `false`) goes one step further:
-misread shots are **dropped** instead of forwarded with the fallback angle.
-They are still logged (with a warning naming the shot number), but not
-written to the CSV, not streamed over SSE, and not forwarded to the
-simulator. Everything else about the shot handshake is unaffected —
-sub-packet ACKs still complete, so the radar keeps measuring normally.
-Note the shot counter still counts dropped shots, so delivered shot
-numbers can skip (shot 3 dropped → next delivered shot is #4); the log
-shows exactly what was dropped and why.
-
-```yaml
-ignore_missing_launch_angle: true  # default: false
-```
-
-The startup line shows which mode is active: `misreads=fallback(10°)` or
-`misreads=drop`. `GET /status` reports the configured
-`fallback_launch_angle_deg`.
-
-## HTTP API server
-
-Optional (off by default). With `http.enabled: true`, the tool runs a small
-HTTP server (default `127.0.0.1:8080`; set `http.host: 0.0.0.0` to expose on
-the LAN) so other programs can consume the capture without touching BLE or
-the simulator protocol. All responses are JSON with permissive CORS
-(`Access-Control-Allow-Origin: *`), so browser dashboards can call it
-directly.
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/status` | GET | readiness/connected snapshot |
-| `/shots` | GET | Server-Sent Events stream of shots |
-| `/club` | PUT | select the radar club (DeviceSetting 0x6F write) |
+| `/status` | GET | connection + session snapshot (JSON) |
+| `/shots` | GET | live shot stream (Server-Sent Events, JSON) |
+| `/club` | PUT | select the radar club — body `{"club": "7i"}` |
 
-**`GET /status`** — connection/readiness state:
-
-```json
-{
-  "ok": true, "version": "0.9.0", "uptime_secs": 42,
-  "radar_connected": true, "device": "SC4PRO",
-  "shots": 3, "club": "7i",
-  "sim_enabled": true, "sim_connected": true, "sim_addr": "127.0.0.1:9210",
-  "sse_subscribers": 1, "fallback_launch_angle_deg": 10.0
-}
-```
-
-**`GET /shots`** — SSE stream (`text/event-stream`). Sends an initial
-`status` event (same payload as `GET /status`), then one `event: shot` per
-completed shot — single-line JSON, same units as the CSV export (mph / yd /
-deg / rpm) and the same launch-angle sentinel guard as the simulator bridge.
-A `: keepalive` comment every 15 s keeps proxies from timing out the stream;
-a failed write (client gone) ends it. Demo shots are broadcast too, so the
-endpoint can be tested without a radar.
-
-**`PUT /club`** — body is JSON `{"club": "7i"}` or a bare club name
-(`driver`, `3w`–`7w`, `3h`–`7h`, `3i`–`9i`, `pw`, `gw`, `sw`, `lw`, `putter`).
-The command travels to the capture loop — the single BLE writer — which
-performs the DeviceSetting (0x6F) write and reports the result:
-
-- `200 {"ok": true, "club": "7i", "id": 12}` — written and confirmed
-- `400` — unknown/missing club name
-- `503` — no capture loop running (radar not connected, demo/sim-only mode)
-- `504` — radar did not confirm within 5 s
-
-Errors elsewhere are `404` (unknown path) / `405` (wrong method), both JSON.
-
-Example — watch shots and change club from a dashboard:
+Dashboard snippet:
 
 ```js
 const es = new EventSource("http://127.0.0.1:8080/shots");
 es.addEventListener("shot", e => console.log(JSON.parse(e.data)));
+
 await fetch("http://127.0.0.1:8080/club", {
-  method: "PUT", body: JSON.stringify({ club: "driver" })
+  method: "PUT",
+  body: JSON.stringify({ club: "driver" }),
 });
 ```
 
-## Simulator bridge (Open Connect)
+To reach the API from other devices on your network (phone, tablet), set
+`http.host: 0.0.0.0`.
 
-With the bridge enabled, every completed shot is forwarded as one
-newline-delimited JSON object per [GSPro Open Connect v1](https://gsprogolf.com/GSProConnectV1.html):
-speeds converted m/s → mph, distances m → yards, spin passed through as rpm,
-angles as degrees (+ right). The bridge connects as a TCP client, sends a
-ready ping on connect, heartbeats every 30 s, auto-reconnects (default every
-5 s), and logs every simulator response (`RX 200` / `201` / errors) to the
-capture log. Wire behavior was probe-verified live against Muni Golf (which
-showed the bridge connected and rendered the demo shots). The implementation
-follows the official v1 spec end-to-end (shot format, ready/heartbeat, `201`
-player info incl. the standard club vocabulary), so it is **not Muni-specific**
-— Muni is just the sim that was live-validated. Other Open Connect servers
-work the same way, e.g. OpenGolfSim's Developer API (TCP 3111):
-`sim: { host: 127.0.0.1, port: 3111 }`.
+### Test the simulator connection without the radar
 
-**Club sync:** the simulator pushes `Code:201` player-information messages
-whenever the club changes in its UI. With `sim.club_sync: true` (default),
-codes are applied to the radar as DeviceSetting (0x6F) writes — the same
-frame E6 sends on club change. The full SC4 Pro club enumeration is mapped
-(DR, W3–W7, H3–H7, I3–I9, PW, GW, SW, LW, PT — hybrids are "Utility" in the
-SC4 Pro app's naming); only W2/H2/I1/I2 exist in no device club list and are
-logged + ignored. The reader also handles sims packing `200`+`201` into a
-single TCP segment — even with no newlines at all (Muni did that in a range
-session; objects are extracted by brace depth, not by lines).
+```yaml
+sim:
+  enabled: true
+demo_shot: true
+demo_count: 1
+```
 
-⚠ **Muni Golf quirks** (observed 2026-12-19):
-- It has a per-shot **"not ready" cooldown**: a shot arriving too soon after
-  the previous one is ACKed `200 "Shot received successfully"` but **not
-  rendered** (the UI shows "not ready"; even 10 s spacing lost one shot in a
-  range session). Demo spacing is 15 s (user's real-usage wait); real radar
-  shots are naturally paced by the swing. Shot messages carry **no club
-  field** — Muni renders every shot with the club selected in its own UI.
-- Its answers can lag badly right after startup (one batch arrived ~40 s
-  late, concatenated, no newlines) but are instant once it settles. The game
-  process also exited once during burst testing; the bridge spaces
-  ready→first-shot by 300 ms as a precaution.
+The tool sends one synthetic shot (or `demo_count` shots, 15 s apart) through
+the simulator bridge — a quick way to check that the simulator receives shots
+before a real session.
+
+## Misread shots
+
+Occasionally the radar's launch sensor fails and reports an implausible
+launch angle instead of a measurement. By default the tool still forwards the
+shot, with the launch angle replaced by a safe fallback
+(`fallback_launch_angle_deg`, default `10°`).
+
+Prefer to discard such shots entirely? Set:
+
+```yaml
+ignore_missing_launch_angle: true
+```
+
+Misread shots are then logged (with a warning) but not sent to the
+simulator, the CSV file or the HTTP API. The rest of your session is
+unaffected.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| “No radar found” | Pair the radar in your OS Bluetooth settings first (PIN shown on the radar screen). Close E6 Connect / the Voice Caddie app — Bluetooth allows only one connection. Power-cycle the radar. Increase `scan_secs` if needed. |
+| Simulator shows nothing | The simulator must be running. Check the port: Muni Golf = `9210`, GSPro = `921`. Look at `live_test.log` for details. |
+| Ball flies backward in the simulator | The radar misread the launch angle — see [Misread shots](#misread-shots). |
+| Need the API from another device | Set `http.host: 0.0.0.0`. |
+| Want the defaults back | Delete `sc4-capture.yaml`; it is recreated on the next run. |
+
+Everything the tool does is also written to the log file (`live_test.log` by
+default).
+
+## Building from source
+
+Prebuilt Windows binaries are on the Releases page. To build yourself
+(Windows, Linux or macOS — anywhere Rust runs):
+
+1. Install Rust: <https://rustup.rs>
+2. In this folder:
+
+   ```
+   cargo build --release
+   ```
+
+The binary ends up in `target/release/` (`sc4-capture.exe` on Windows).
 
 ## License
 
-TBD (decide before publishing).
+MIT — see [LICENSE](LICENSE).

@@ -713,6 +713,22 @@ mod cfg_tests {
     }
 
     #[test]
+    fn bundled_scenario_configs_parse() {
+        // The ready-made configs shipped in configs/ (README: "Ready-made
+        // configs") must stay valid for the config schema — deny_unknown_fields
+        // rejects typos, so a stale key here would break the examples.
+        for name in ["muni", "csv", "server"] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("configs")
+                .join(format!("{name}.yaml"));
+            let text = std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("missing scenario config {}: {e}", p.display()));
+            serde_yaml::from_str::<Config>(&text)
+                .unwrap_or_else(|e| panic!("{} does not parse: {e}", p.display()));
+        }
+    }
+
+    #[test]
     fn fallback_launch_angle_parses_and_validates() {
         let p = tmp("fallback-vla");
         std::fs::write(&p, "fallback_launch_angle_deg: 15.5\n").unwrap();

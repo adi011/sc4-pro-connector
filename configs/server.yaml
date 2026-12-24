@@ -1,0 +1,26 @@
+# sc4-capture — scenario: HTTP API server
+#
+# Serves shot data over HTTP so dashboards / other apps can consume it:
+#   GET  http://127.0.0.1:8080/status   connection + session snapshot (JSON)
+#   GET  http://127.0.0.1:8080/shots    live shot stream (Server-Sent Events)
+#   PUT  http://127.0.0.1:8080/club     {"club": "7i"} — select the radar club
+#
+# To reach the API from other devices on your network (phone, tablet),
+# set host: 0.0.0.0 below.
+#
+# Run (from the folder containing this file):
+#   sc4-capture.exe configs/server.yaml
+#
+# Before you start: pair the SC4 Pro radar in your OS Bluetooth settings and
+# close E6 Connect / any other app using it (one Bluetooth connection at a
+# time).
+
+device: SC4PRO
+
+sim:
+  enabled: false          # no simulator — HTTP API only
+
+http:
+  enabled: true
+  host: 127.0.0.1         # 0.0.0.0 to expose on the LAN
+  port: 8080

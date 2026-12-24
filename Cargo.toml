@@ -2,8 +2,11 @@
 name = "sc4-capture"
 version = "0.9.0"
 edition = "2021"
-description = "Voice Caddie SC4 Pro BLE shot-data capture tool (two-way, with ACK engine)"
+description = "Send Voice Caddie SC4 Pro radar shots to golf simulators, CSV files, or an HTTP API"
 license = "MIT"
+readme = "README.md"
+keywords = ["golf", "radar", "voice-caddie", "sc4-pro", "golf-simulator"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 btleplug = "0.13"

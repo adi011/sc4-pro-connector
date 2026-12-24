@@ -1,0 +1,26 @@
+# sc4-capture — scenario: play in Muni Golf
+#
+# Forwards every shot you hit to Muni Golf over the Open Connect protocol.
+# With club_sync enabled, selecting a club in the simulator updates the radar.
+#
+# Run (from the folder containing this file):
+#   sc4-capture.exe configs/muni.yaml
+# ...or copy this file next to sc4-capture.exe and run:
+#   sc4-capture.exe muni.yaml
+#
+# Before you start:
+#   1. Pair the SC4 Pro radar in your OS Bluetooth settings (the radar shows
+#      a 6-digit PIN on its screen).
+#   2. Close E6 Connect or any other app using the radar — Bluetooth allows
+#      only one connection at a time.
+#   3. Start Muni Golf, then start this tool.
+
+device: SC4PRO            # radar name substring (or MAC address)
+
+sim:
+  enabled: true
+  host: 127.0.0.1         # Muni Golf runs on this machine
+  port: 9210              # Muni Golf = 9210 (GSPro would be 921)
+  device_id: SC4Pro Bridge 1.0
+  retry_secs: 5.0         # reconnect interval while the simulator is unreachable
+  club_sync: true         # tell the radar which club the simulator selected
