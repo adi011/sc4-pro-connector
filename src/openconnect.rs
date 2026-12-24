@@ -36,6 +36,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -241,14 +242,17 @@ impl Bridge {
 
     /// Spawn the bridge task. Returns the sender used to forward shots.
     /// `sim_tx` (when present) carries simulator-originated events (201
-    /// player info) back to the capture loop.
+    /// player info) back to the capture loop. `sim_connected` (when
+    /// present) is an atomic flag kept in sync with the TCP connection
+    /// state, read by the HTTP API's `GET /status`.
     pub fn spawn(
         self,
         log: Arc<crate::Logger>,
         sim_tx: Option<mpsc::Sender<SimEvent>>,
+        sim_connected: Option<Arc<AtomicBool>>,
     ) -> mpsc::Sender<BridgeMsg> {
         let (tx, rx) = mpsc::channel::<BridgeMsg>(64);
-        tokio::spawn(self.run(rx, log, sim_tx));
+        tokio::spawn(self.run(rx, log, sim_tx, sim_connected));
         tx
     }
 
@@ -257,7 +261,13 @@ impl Bridge {
         mut rx: mpsc::Receiver<BridgeMsg>,
         log: Arc<crate::Logger>,
         sim_tx: Option<mpsc::Sender<SimEvent>>,
+        sim_connected: Option<Arc<AtomicBool>>,
     ) {
+        let set_conn_flag = |up: bool| {
+            if let Some(f) = &sim_connected {
+                f.store(up, Ordering::Relaxed);
+            }
+        };
         let mut conn: Option<Conn> = None;
         let mut shot_no: u32 = 0;
         let mut retry_ticker = tokio::time::interval(self.retry);
@@ -276,7 +286,10 @@ impl Bridge {
                 _ = retry_ticker.tick() => {
                     if conn.is_none() {
                         match self.connect(&mut conn, &log, &sim_tx).await {
-                            Ok(()) => down_warned = false,
+                            Ok(()) => {
+                                down_warned = false;
+                                set_conn_flag(true);
+                            }
                             Err(e) if !down_warned => {
                                 log.warn(&format!(
                                     "Open Connect: cannot reach {} — {e:#} \
@@ -300,6 +313,7 @@ impl Bridge {
                             ));
                             conn = None;
                             down_warned = false;
+                            set_conn_flag(false);
                         }
                     }
                 }
@@ -333,6 +347,9 @@ impl Bridge {
                                 ));
                                 continue;
                             }
+                            if fresh_connect {
+                                set_conn_flag(true);
+                            }
                             // Precaution: Muni Golf's server was observed to
                             // stall once when a ready ping and a shot arrived
                             // back-to-back in one burst (2026-12-19). Only
@@ -354,6 +371,7 @@ impl Bridge {
                                     ));
                                     conn = None;
                                     down_warned = false;
+                                    set_conn_flag(false);
                                 }
                             }
                         }

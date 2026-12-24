@@ -22,10 +22,12 @@
 //!
 //! The config covers everything: radar device, ACK engine, logging, club,
 //! the simulator bridge (`sim:` section — enabled, host, port, device_id,
-//! retry_secs, club_sync), the CSV shot export (`csv:` section) and the
-//! test modes (`demo_shot`, `demo_count`, `sim_only`). See
+//! retry_secs, club_sync), the CSV shot export (`csv:` section), the HTTP
+//! API server (`http:` section — GET /status, GET /shots SSE, PUT /club)
+//! and the test modes (`demo_shot`, `demo_count`, `sim_only`). See
 //! DEFAULT_CONFIG_TEMPLATE for the full schema.
 
+mod httpserver;
 mod openconnect;
 mod protocol;
 
@@ -38,6 +40,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -83,6 +86,10 @@ const DEFAULT_CSV_FILE: &str = "shots.csv";
 /// :921 — set `sim.port: 921` for it).
 const DEFAULT_SIM_HOST: &str = "127.0.0.1";
 const DEFAULT_SIM_PORT: u16 = 9210;
+
+/// HTTP API server defaults (config `http:` section).
+const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
+const DEFAULT_HTTP_PORT: u16 = 8080;
 
 /// Written verbatim when the config file does not exist yet. Keep it valid
 /// YAML and ASCII (it is shown to the user as the reference documentation).
@@ -159,6 +166,21 @@ csv:
   # radar's unmeasured-launch 115° sentinel becomes the low fallback).
   fields: all
 
+# --- HTTP API server (optional; disabled by default) ---
+#
+# Lets other programs consume the capture without touching BLE:
+#   GET  /status  readiness/connected snapshot (radar, sim bridge,
+#                 shots, club, SSE subscriber count) — JSON
+#   GET  /shots   Server-Sent Events stream: one JSON `shot` event per
+#                 completed shot (units mph / yd / deg / rpm)
+#   PUT  /club    select the radar club — body {"club": "7i"} or a bare
+#                 club name; writes DeviceSetting (0x6F) to the radar
+
+http:
+  enabled: false
+  host: 127.0.0.1    # 0.0.0.0 to expose on the LAN
+  port: 8080
+
 # --- test modes (no radar needed; both require sim.enabled) ---
 
 # true = send synthetic shots through the simulator bridge and exit
@@ -195,6 +217,14 @@ struct CsvConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct HttpConfig {
+    enabled: Option<bool>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
     device: Option<String>,
     ack_mode: Option<String>,
@@ -207,6 +237,7 @@ struct Config {
     club: Option<String>,
     sim: Option<SimConfig>,
     csv: Option<CsvConfig>,
+    http: Option<HttpConfig>,
     demo_shot: Option<bool>,
     demo_count: Option<u32>,
     sim_only: Option<bool>,
@@ -259,6 +290,17 @@ fn resolve_sim_addr(sim: &SimConfig) -> Result<String> {
         bail!("sim.host must not be empty");
     }
     let port = sim.port.unwrap_or(DEFAULT_SIM_PORT);
+    Ok(format!("{host}:{port}"))
+}
+
+/// Build the HTTP API `host:port` address from the config. Defaults:
+/// 127.0.0.1:8080 (localhost only; set host 0.0.0.0 to expose on the LAN).
+fn resolve_http_addr(h: &HttpConfig) -> Result<String> {
+    let host = h.host.as_deref().unwrap_or(DEFAULT_HTTP_HOST).trim();
+    if host.is_empty() {
+        bail!("http.host must not be empty");
+    }
+    let port = h.port.unwrap_or(DEFAULT_HTTP_PORT);
     Ok(format!("{host}:{port}"))
 }
 
@@ -988,6 +1030,7 @@ async fn process_frame(
     bridge_tx: &Option<mpsc::Sender<openconnect::BridgeMsg>>,
     csv: Option<&mut CsvExport>,
     club_now: Option<u8>,
+    http: Option<&Arc<httpserver::ServerState>>,
     log: &Logger,
 ) {
     let Some(frame) = protocol::parse_frame(bytes) else {
@@ -1020,6 +1063,12 @@ async fn process_frame(
                 if let Err(e) = csv.write_row(shot_no, &data, club_now) {
                     log.warn(&format!("CSV export: row not written ({e:#})"));
                 }
+            }
+            // HTTP API (if enabled): count the shot and broadcast it to SSE
+            // subscribers — also before the bridge send moves `data`.
+            if let Some(h) = http {
+                h.shots.fetch_add(1, Ordering::Relaxed);
+                let _ = h.shots_tx.send(httpserver::shot_event_json(shot_no, &data, club_now));
             }
             // Forward the decoded shot to the simulator bridge (if enabled).
             if let Some(tx) = bridge_tx {
@@ -1202,6 +1251,11 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| DEFAULT_CSV_FILE.to_string()),
     );
 
+    // ---- HTTP API server settings ----
+    let http_cfg = cfg.http.unwrap_or_default();
+    let http_enabled = http_cfg.enabled.unwrap_or(false);
+    let http_addr = resolve_http_addr(&http_cfg)?;
+
     // ---- simulator bridge settings ----
     let sim_cfg = cfg.sim.unwrap_or_default();
     let sim_enabled = sim_cfg.enabled.unwrap_or(true);
@@ -1235,7 +1289,7 @@ async fn main() -> Result<()> {
         }
     ));
     log.info(&format!(
-        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} sim={} csv={}",
+        "platform={}/{} device='{}' ack={:?} write={} scan={}s poll={}s club={} sim={} csv={} http={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         device,
@@ -1268,7 +1322,39 @@ async fn main() -> Result<()> {
         } else {
             "off".to_string()
         },
+        if http_enabled {
+            http_addr.clone()
+        } else {
+            "off".to_string()
+        },
     ));
+
+    // HTTP API server (if enabled): state shared with the HTTP handlers;
+    // club commands travel to the capture loop (the single BLE writer)
+    // over `http_club_rx`. Bind before spawning so a port clash fails
+    // loudly at startup.
+    let (http_club_tx, mut http_club_rx) = mpsc::unbounded_channel::<httpserver::ClubCmd>();
+    let http_state = if http_enabled {
+        Some(httpserver::ServerState::new(
+            device.clone(),
+            sim_enabled,
+            sim_addr.clone(),
+            http_club_tx,
+        ))
+    } else {
+        None
+    };
+    if let Some(st) = &http_state {
+        let listener = tokio::net::TcpListener::bind(&http_addr)
+            .await
+            .with_context(|| format!("cannot bind HTTP API on {http_addr}"))?;
+        log.info(&format!(
+            "HTTP API on {http_addr} — GET /status, GET /shots (SSE), PUT /club"
+        ));
+        let st2 = st.clone();
+        let lg = log.clone();
+        tokio::spawn(async move { httpserver::serve(listener, st2, lg).await });
+    }
 
     // Simulator bridge (Open Connect TCP/JSON), if enabled. sim_rx carries
     // simulator-originated events (201 player info, 200 acks) back to the
@@ -1282,7 +1368,13 @@ async fn main() -> Result<()> {
                 device_id.clone(),
                 Duration::from_secs_f64(sim_retry_secs),
             )
-            .spawn(log.clone(), Some(sim_tx)),
+            .spawn(
+                log.clone(),
+                Some(sim_tx),
+                http_state
+                    .as_ref()
+                    .map(|s| s.sim_connected.clone()),
+            ),
         )
     } else {
         None
@@ -1301,16 +1393,25 @@ async fn main() -> Result<()> {
         const DEMO_SPACING: Duration = Duration::from_secs(15);
         const DEMO_ACK_TIMEOUT: Duration = Duration::from_secs(50);
         let tx = bridge_tx.as_ref().unwrap();
+        // No capture loop in demo mode: PUT /club answers 503.
+        drop(http_club_rx);
         log.info(&format!(
             "demo mode: sending {} synthetic shot(s) through the simulator bridge ({:.0}s apart) ...",
             demo_count,
             DEMO_SPACING.as_secs_f64()
         ));
         for i in 0..demo_count {
+            let variant = openconnect::demo_shot_data_variant(i);
+            // HTTP API (if enabled): synthetic shots also stream to SSE
+            // subscribers, so the endpoint can be tested without a radar.
+            if let Some(h) = &http_state {
+                h.shots.fetch_add(1, Ordering::Relaxed);
+                let _ = h
+                    .shots_tx
+                    .send(httpserver::shot_event_json(i as u64 + 1, &variant, None));
+            }
             if tx
-                .send(openconnect::BridgeMsg::Shot(
-                    openconnect::demo_shot_data_variant(i),
-                ))
+                .send(openconnect::BridgeMsg::Shot(variant))
                 .await
                 .is_err()
             {
@@ -1353,6 +1454,8 @@ async fn main() -> Result<()> {
         log.info(
             "sim-only mode: listening for club changes from the simulator — change club in your sim; Ctrl+C to quit",
         );
+        // No capture loop in sim-only mode: PUT /club answers 503.
+        drop(http_club_rx);
         let mut current_club: Option<u8> = None;
         let mut last_sim_club_code: Option<String> = None;
         loop {
@@ -1446,6 +1549,9 @@ async fn main() -> Result<()> {
 
     target.subscribe(&notify_char).await?;
     let mut notifications = target.notifications().await?;
+    if let Some(h) = &http_state {
+        h.radar_connected.store(true, Ordering::Relaxed);
+    }
     log.info(&format!(
         "subscribed to 50340003 — hit some shots! (ShotReady re-arm poll every {}s; Ctrl+C to quit)",
         if poll_secs > 0.0 { format!("{:.1}", poll_secs) } else { "off".to_string() }
@@ -1480,6 +1586,9 @@ async fn main() -> Result<()> {
     // CLI; the simulator's 201 player messages can change it mid-session.
     let mut current_club = club_id;
     let mut last_sim_club_code: Option<String> = None;
+    if let Some(h) = &http_state {
+        *h.club.lock().unwrap() = current_club;
+    }
     let sim_events_enabled = sim_enabled && club_sync;
 
     let sig = tokio::signal::ctrl_c();
@@ -1514,11 +1623,14 @@ async fn main() -> Result<()> {
                         process_frame(
                             &vn.value, &target, &write_char, write_type,
                             ack_mode, &custom_reply, &reasm, &stats, &bridge_tx,
-                            csv_out.as_mut(), current_club, &log,
+                            csv_out.as_mut(), current_club, http_state.as_ref(), &log,
                         ).await;
                     }
                     None => {
                         log.warn("notification stream ended — disconnecting");
+                        if let Some(h) = &http_state {
+                            h.radar_connected.store(false, Ordering::Relaxed);
+                        }
                         break;
                     }
                 }
@@ -1540,10 +1652,40 @@ async fn main() -> Result<()> {
                             &code, &mut current_club, &mut last_sim_club_code,
                             &target, &write_char, write_type, &log,
                         ).await;
+                        if let Some(h) = &http_state {
+                            *h.club.lock().unwrap() = current_club;
+                        }
                     }
                     // 200 acks are already logged by the reader; nothing to do.
                     Some(openconnect::SimEvent::ShotAck) => {}
                     None => {}
+                }
+            }
+            // Club selection via the HTTP API (PUT /club): this loop is the
+            // single BLE writer, so the command is executed here and the
+            // result reported back to the HTTP handler.
+            cmd = http_club_rx.recv() => {
+                if let Some(httpserver::ClubCmd { id, reply }) = cmd {
+                    let frame = protocol::build_device_setting_club(id);
+                    match target.write(&write_char, &frame, write_type).await {
+                        Ok(()) => {
+                            log.tx(&format!(
+                                "DeviceSetting club={} (0x{:02x}) via HTTP: {}",
+                                protocol::club_name(id),
+                                id,
+                                hexdump(&frame)
+                            ));
+                            current_club = Some(id);
+                            if let Some(h) = &http_state {
+                                *h.club.lock().unwrap() = Some(id);
+                            }
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(e) => {
+                            log.warn(&format!("HTTP club-set write failed: {e}"));
+                            let _ = reply.send(Err(format!("BLE write failed: {e}")));
+                        }
+                    }
                 }
             }
             _ = ticker.tick() => {

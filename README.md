@@ -15,8 +15,9 @@ file.
 | Phase | State |
 |---|---|
 | Protocol reverse-engineering (framing, checksum, ACK, re-arm, club select) | ✅ done — wire format summarized below |
-| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.6.0 — live-validated on hardware |
-| Simulator connector (Open Connect TCP/JSON) | ✅ v0.6.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
+| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.8.0 — live-validated on hardware |
+| Simulator connector (Open Connect TCP/JSON) | ✅ v0.8.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
+| HTTP API server (status / SSE shots / club select) | ✅ v0.8.0 — optional, off by default |
 
 ## What the radar speaks (short version)
 
@@ -38,6 +39,7 @@ wire-format documentation lives in the private reverse-engineering workspace
 ```
 src/main.rs        BLE capture loop, ACK engine, shot reassembly/decode, club select, CLI
 src/openconnect.rs GSPro Open Connect TCP/JSON simulator bridge
+src/httpserver.rs  optional HTTP API server (status, SSE shots, club select)
 src/protocol.rs    framing, checksums, command frames, club mapping (+ unit tests)
 build.ps1          Windows build script (GNU toolchain + dlltool bootstrap)
 ```
@@ -111,6 +113,11 @@ csv:
   file: shots.csv      # appended; use {timestamp} for a per-session file
   fields: all          # or an explicit list (see below)
 
+http:
+  enabled: false       # true = HTTP API server (see below)
+  host: 127.0.0.1      # 0.0.0.0 to expose on the LAN
+  port: 8080
+
 demo_shot: false       # test modes (need sim.enabled)
 demo_count: 1
 sim_only: false
@@ -155,6 +162,63 @@ csv:
 
 Unknown field names, duplicates, and empty lists are rejected at startup
 with the list of available names.
+
+## HTTP API server
+
+Optional (off by default). With `http.enabled: true`, the tool runs a small
+HTTP server (default `127.0.0.1:8080`; set `http.host: 0.0.0.0` to expose on
+the LAN) so other programs can consume the capture without touching BLE or
+the simulator protocol. All responses are JSON with permissive CORS
+(`Access-Control-Allow-Origin: *`), so browser dashboards can call it
+directly.
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/status` | GET | readiness/connected snapshot |
+| `/shots` | GET | Server-Sent Events stream of shots |
+| `/club` | PUT | select the radar club (DeviceSetting 0x6F write) |
+
+**`GET /status`** — connection/readiness state:
+
+```json
+{
+  "ok": true, "version": "0.8.0", "uptime_secs": 42,
+  "radar_connected": true, "device": "SC4PRO",
+  "shots": 3, "club": "7i",
+  "sim_enabled": true, "sim_connected": true, "sim_addr": "127.0.0.1:9210",
+  "sse_subscribers": 1
+}
+```
+
+**`GET /shots`** — SSE stream (`text/event-stream`). Sends an initial
+`status` event (same payload as `GET /status`), then one `event: shot` per
+completed shot — single-line JSON, same units as the CSV export (mph / yd /
+deg / rpm) and the same launch-angle sentinel guard as the simulator bridge.
+A `: keepalive` comment every 15 s keeps proxies from timing out the stream;
+a failed write (client gone) ends it. Demo shots are broadcast too, so the
+endpoint can be tested without a radar.
+
+**`PUT /club`** — body is JSON `{"club": "7i"}` or a bare club name
+(`driver`, `3w`–`7w`, `3h`–`7h`, `3i`–`9i`, `pw`, `gw`, `sw`, `lw`, `putter`).
+The command travels to the capture loop — the single BLE writer — which
+performs the DeviceSetting (0x6F) write and reports the result:
+
+- `200 {"ok": true, "club": "7i", "id": 12}` — written and confirmed
+- `400` — unknown/missing club name
+- `503` — no capture loop running (radar not connected, demo/sim-only mode)
+- `504` — radar did not confirm within 5 s
+
+Errors elsewhere are `404` (unknown path) / `405` (wrong method), both JSON.
+
+Example — watch shots and change club from a dashboard:
+
+```js
+const es = new EventSource("http://127.0.0.1:8080/shots");
+es.addEventListener("shot", e => console.log(JSON.parse(e.data)));
+await fetch("http://127.0.0.1:8080/club", {
+  method: "PUT", body: JSON.stringify({ club: "driver" })
+});
+```
 
 ## Simulator bridge (Open Connect)
 
