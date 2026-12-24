@@ -29,19 +29,22 @@ any combination works at once. The ready-made configs in
 - All three can run at the same time (e.g. simulator **and** CSV)
 - Handles the radar's occasional misreads gracefully
   ([see below](#misread-shots))
-- Cross-platform: one self-contained binary for Windows, Linux and macOS
+- Cross-platform: native binaries for Windows, Linux and macOS
 - Everything is also written to a log file you can inspect
 
 ## Requirements
 
 - A **Voice Caddie SC4 Pro** radar
 - A computer with Bluetooth LE:
-  - **Windows 10/11** — prebuilt binaries on this repository's Releases page
-  - **Linux** or **macOS 10.15+** — build from source (no prebuilt
-    binaries; see [Building from source](#building-from-source))
-- No installation or runtime libraries needed — the downloaded `.exe` runs
-  as-is (it only uses components built into Windows; no Visual C++
-  redistributable or other dependencies)
+  - **Windows 10/11** — prebuilt binary on this repository's Releases page
+  - **Linux (x86_64)** — prebuilt binary on the Releases page (requires
+    glibc 2.35+ — Ubuntu 22.04+, Debian 12+, Fedora 35+ or newer)
+  - **macOS 10.15+** — build from source (no prebuilt binary; see
+    [Building from source](#building-from-source))
+- No installation needed — the downloads run as-is. The Windows binary is
+  fully standalone (only components built into Windows; no Visual C++
+  redistributable); the Linux binary uses standard system libraries
+  (glibc, libdbus) present on every desktop Linux.
 - For simulator mode: a simulator that speaks **Open Connect**
   (Muni Golf, GSPro, …)
 
@@ -259,14 +262,17 @@ default).
 
 ## Building from source
 
-Prebuilt binaries are Windows-only (Releases page). To build yourself:
+Prebuilt binaries are on the Releases page (Windows, Linux x86_64). Build
+yourself for other setups (macOS, ARM Linux, …):
 
 1. Install Rust from <https://rustup.rs> — the latest stable release works.
 2. Platform prerequisites:
    - **Windows:** the default toolchain needs the *Visual Studio Build
      Tools* with the “Desktop development in C++” workload installed.
-   - **Linux:** Bluetooth LE via BlueZ — standard on desktop
-     distributions; nothing extra is needed to build.
+   - **Linux (Debian/Ubuntu):** `sudo apt install libdbus-1-dev
+     pkg-config` — the Bluetooth stack itself (BlueZ + D-Bus) is standard
+     on desktop distributions.
+   - **Linux (Fedora):** `sudo dnf install dbus-devel pkgconfig`.
    - **macOS (10.15+):** nothing extra to build, but before the first run
      grant Bluetooth permission to your terminal (System Settings →
      Privacy & Security → Bluetooth) — without it the scan finds nothing.

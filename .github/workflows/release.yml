@@ -1,0 +1,79 @@
+# Publishes a GitHub Release with prebuilt binaries when a version tag
+# (v*) is pushed:
+#
+#   git tag v0.9.0
+#   git push origin v0.9.0
+#
+# Assets: sc4-capture-windows-x86_64.exe, sc4-capture-linux-x86_64 and
+# SHA256SUMS.txt.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # GitHub's Windows runners use the MSVC toolchain by default —
+          # nothing special needed (the GNU/dlltool quirks in build.ps1
+          # are specific to the development machine).
+          - os: windows-latest
+            asset: sc4-capture-windows-x86_64.exe
+            path: target/release/sc4-capture.exe
+          # ubuntu-22.04 pins glibc at 2.35 so the binary also runs on
+          # older distributions (Ubuntu 22.04+, Debian 12+, Fedora 35+,
+          # ...) instead of only the newest runner image.
+          - os: ubuntu-22.04
+            asset: sc4-capture-linux-x86_64
+            path: target/release/sc4-capture
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The BLE stack (btleplug -> bluez-async -> dbus -> libdbus-sys)
+      # links against the system libdbus via pkg-config.
+      - name: install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: test
+        run: cargo test
+      - name: build
+        run: cargo build --release
+      - name: strip (Linux)
+        if: runner.os == 'Linux'
+        run: strip target/release/sc4-capture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.path }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum */sc4-capture-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sc4-capture-windows-x86_64.exe/sc4-capture-windows-x86_64.exe
+            dist/sc4-capture-linux-x86_64/sc4-capture-linux-x86_64
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
