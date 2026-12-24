@@ -69,6 +69,9 @@ pub struct ServerState {
     pub shots_tx: broadcast::Sender<String>,
     /// Club commands into the capture loop.
     pub club_tx: mpsc::UnboundedSender<ClubCmd>,
+    /// Launch angle assumed for misread shots (config
+    /// `fallback_launch_angle_deg`).
+    pub fallback_deg: f64,
 }
 
 impl ServerState {
@@ -77,6 +80,7 @@ impl ServerState {
         sim_enabled: bool,
         sim_addr: String,
         club_tx: mpsc::UnboundedSender<ClubCmd>,
+        fallback_deg: f64,
     ) -> Arc<Self> {
         let (shots_tx, _) = broadcast::channel::<String>(64);
         Arc::new(Self {
@@ -91,6 +95,7 @@ impl ServerState {
             sse_subs: AtomicUsize::new(0),
             shots_tx,
             club_tx,
+            fallback_deg,
         })
     }
 }
@@ -106,11 +111,18 @@ fn round2(v: f64) -> f64 {
 /// One SSE `shot` event: single-line JSON. Same units as the CSV export
 /// and the simulator bridge (mph / yards / degrees / rpm). The launch
 /// angle is the sim-facing value (the radar's unmeasured 115° sentinel
-/// becomes the low fallback, same guard as the bridge).
-pub fn shot_event_json(shot_no: u64, d: &protocol::ShotData, club: Option<u8>) -> String {
+/// becomes the configured fallback — `fallback_deg`, same guard as the
+/// bridge).
+pub fn shot_event_json(
+    shot_no: u64,
+    d: &protocol::ShotData,
+    club: Option<u8>,
+    fallback_deg: f64,
+) -> String {
     let mph = crate::openconnect::MPS_TO_MPH;
     let yd = crate::openconnect::M_TO_YARDS;
-    let (vla, _) = crate::openconnect::sanitize_launch_angle(d.launch_angle_deg as f64);
+    let (vla, _) =
+        crate::openconnect::sanitize_launch_angle(d.launch_angle_deg as f64, fallback_deg);
     let smash: Option<f64> = if d.club_speed_mps > 0.0 {
         Some(round2(d.ball_speed_mps as f64 / d.club_speed_mps as f64))
     } else {
@@ -154,6 +166,7 @@ pub fn status_json(st: &ServerState) -> Value {
         "sim_connected": st.sim_enabled && st.sim_connected.load(Ordering::Relaxed),
         "sim_addr": if st.sim_enabled { Some(st.sim_addr.as_str()) } else { None },
         "sse_subscribers": st.sse_subs.load(Ordering::Relaxed),
+        "fallback_launch_angle_deg": st.fallback_deg,
     })
 }
 
@@ -479,7 +492,13 @@ mod tests {
     fn state(device: &str) -> Arc<ServerState> {
         let (club_tx, club_rx) = mpsc::unbounded_channel();
         drop(club_rx);
-        ServerState::new(device.to_string(), false, String::new(), club_tx)
+        ServerState::new(
+            device.to_string(),
+            false,
+            String::new(),
+            club_tx,
+            crate::openconnect::DEFAULT_LAUNCH_ANGLE_DEG,
+        )
     }
 
     async fn read_headers<R: AsyncBufReadExt + Unpin>(rd: &mut R) -> String {
@@ -518,7 +537,7 @@ mod tests {
     #[test]
     fn shot_event_json_fields_and_units() {
         let d = crate::openconnect::demo_shot_data();
-        let s = shot_event_json(1, &d, Some(protocol::CLUB_7_IRON));
+        let s = shot_event_json(1, &d, Some(protocol::CLUB_7_IRON), 10.0);
         assert!(!s.contains('\n'), "event data must be single-line");
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["shot"], 1);
@@ -531,13 +550,16 @@ mod tests {
         // sentinel launch → fallback; no club → null
         let mut d2 = crate::openconnect::demo_shot_data();
         d2.launch_angle_deg = 115.0;
-        let v2: Value = serde_json::from_str(&shot_event_json(2, &d2, None)).unwrap();
+        let v2: Value = serde_json::from_str(&shot_event_json(2, &d2, None, 10.0)).unwrap();
         assert_eq!(v2["launch_angle_deg"], 10.0);
         assert!(v2["club"].is_null());
+        // the fallback itself is configurable
+        let v2b: Value = serde_json::from_str(&shot_event_json(2, &d2, None, 15.5)).unwrap();
+        assert_eq!(v2b["launch_angle_deg"], 15.5);
         // zero club speed → smash null (no division by zero)
         let mut d3 = crate::openconnect::demo_shot_data();
         d3.club_speed_mps = 0.0;
-        let v3: Value = serde_json::from_str(&shot_event_json(3, &d3, None)).unwrap();
+        let v3: Value = serde_json::from_str(&shot_event_json(3, &d3, None, 10.0)).unwrap();
         assert!(v3["smash_factor"].is_null());
     }
 
@@ -556,6 +578,7 @@ mod tests {
         assert_eq!(v["sim_enabled"], false);
         assert_eq!(v["sim_connected"], false);
         assert!(v["sim_addr"].is_null());
+        assert_eq!(v["fallback_launch_angle_deg"], 10.0);
         assert!(v["version"]
             .as_str()
             .unwrap()
@@ -635,7 +658,7 @@ mod tests {
         assert!(ev1.contains("event: status"), "got: {ev1}");
         let d = crate::openconnect::demo_shot_data();
         st.shots_tx
-            .send(shot_event_json(1, &d, None))
+            .send(shot_event_json(1, &d, None, st.fallback_deg))
             .unwrap();
         let ev2 = read_event(&mut rd2).await;
         assert!(ev2.contains("event: shot"), "got: {ev2}");

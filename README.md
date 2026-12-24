@@ -15,9 +15,9 @@ file.
 | Phase | State |
 |---|---|
 | Protocol reverse-engineering (framing, checksum, ACK, re-arm, club select) | ✅ done — wire format summarized below |
-| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.8.1 — live-validated on hardware |
-| Simulator connector (Open Connect TCP/JSON) | ✅ v0.8.1 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
-| HTTP API server (status / SSE shots / club select) | ✅ v0.8.1 — optional, off by default |
+| `sc4-capture` BLE capture tool (Rust, cross-platform) | ✅ v0.9.0 — live-validated on hardware |
+| Simulator connector (Open Connect TCP/JSON) | ✅ v0.9.0 — live-validated: Muni Golf shows connected + renders shots; club sync from sim implemented |
+| HTTP API server (status / SSE shots / club select) | ✅ v0.9.0 — optional, off by default |
 
 ## What the radar speaks (short version)
 
@@ -100,6 +100,7 @@ write_without_response: false
 poll_secs: 2.0        # ShotReady re-arm cadence; 0 disables
 club: null            # driver, 3w-7w, 3h-7h, 3i-9i, pw, gw, sw, lw, putter
 ignore_missing_launch_angle: false  # drop misread shots (see below)
+fallback_launch_angle_deg: 10.0     # angle assumed for misread shots (-5..60)
 
 sim:
   enabled: true        # false = disable Open Connect entirely
@@ -143,7 +144,7 @@ selects the columns — `all` (default) or an explicit list; speeds export in
 | `ball_speed` | ball_speed_mph | |
 | `club_speed` | club_speed_mph | swing speed |
 | `smash` | smash_factor | derived: ball / club speed |
-| `launch_angle` | launch_angle_deg | as forwarded to the sim (115° sentinel → 10° fallback) |
+| `launch_angle` | launch_angle_deg | as forwarded to the sim (misread sentinel → configured fallback) |
 | `launch_direction` | launch_direction_deg | + right / − left |
 | `carry` | carry_yd | |
 | `apex` | apex_yd | |
@@ -164,27 +165,43 @@ csv:
 Unknown field names, duplicates, and empty lists are rejected at startup
 with the list of available names.
 
-## Ignoring misread shots
+## Misread shots: fallback angle and drop option
 
 When the radar's launch sensor fails it reports an implausible launch angle
 instead of a measurement — observed live as exactly **115.0°** (any value
 outside the plausible golf range, NaN included, counts as not measured;
 same check the simulator bridge uses for its fallback). By default such
-shots are still forwarded everywhere, with the angle replaced by the low
-10° fallback.
+shots are still forwarded everywhere, with the angle replaced by a
+fallback.
 
-With `ignore_missing_launch_angle: true` those shots are **dropped**
-instead: they are still logged (with a warning naming the shot number),
-but not written to the CSV, not streamed over SSE, and not forwarded to
-the simulator. Everything else about the shot handshake is unaffected —
+**`fallback_launch_angle_deg`** (default `10.0`) chooses that assumed
+angle — used for the CSV export, the SSE stream and the simulator bridge
+alike. The low default reflects observed misreads skewing low; raise it if
+your misreads should assume a different launch. The value must itself be a
+plausible angle (−5..60°, validated at startup) — an implausible
+"fallback" would just re-inject the misread sentinel.
+
+```yaml
+fallback_launch_angle_deg: 15.0    # default: 10.0
+```
+
+**`ignore_missing_launch_angle`** (default `false`) goes one step further:
+misread shots are **dropped** instead of forwarded with the fallback angle.
+They are still logged (with a warning naming the shot number), but not
+written to the CSV, not streamed over SSE, and not forwarded to the
+simulator. Everything else about the shot handshake is unaffected —
 sub-packet ACKs still complete, so the radar keeps measuring normally.
 Note the shot counter still counts dropped shots, so delivered shot
 numbers can skip (shot 3 dropped → next delivered shot is #4); the log
 shows exactly what was dropped and why.
 
 ```yaml
-ignore_missing_launch_angle: true   # default: false
+ignore_missing_launch_angle: true  # default: false
 ```
+
+The startup line shows which mode is active: `misreads=fallback(10°)` or
+`misreads=drop`. `GET /status` reports the configured
+`fallback_launch_angle_deg`.
 
 ## HTTP API server
 
@@ -205,11 +222,11 @@ directly.
 
 ```json
 {
-  "ok": true, "version": "0.8.0", "uptime_secs": 42,
+  "ok": true, "version": "0.9.0", "uptime_secs": 42,
   "radar_connected": true, "device": "SC4PRO",
   "shots": 3, "club": "7i",
   "sim_enabled": true, "sim_connected": true, "sim_addr": "127.0.0.1:9210",
-  "sse_subscribers": 1
+  "sse_subscribers": 1, "fallback_launch_angle_deg": 10.0
 }
 ```
 

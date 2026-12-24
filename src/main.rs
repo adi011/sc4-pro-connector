@@ -131,8 +131,13 @@ club: null
 # Ignore shots the radar misread: when the launch sensor fails the radar
 # reports an implausible launch angle (115° sentinel). true = such shots are
 # logged but NOT exported (CSV), streamed (SSE) or forwarded to the sim;
-# false (default) = forward them with the low fallback angle (10°).
+# false (default) = forward them with the fallback angle below.
 ignore_missing_launch_angle: false
+
+# Launch angle assumed when the radar did not measure one (implausible
+# value, e.g. the 115° sentinel): degrees, must be within the plausible
+# range -5..60. Default 10 (low, because observed misreads skew low).
+fallback_launch_angle_deg: 10.0
 
 # --- simulator bridge (GSPro Open Connect: TCP + newline-delimited JSON) ---
 
@@ -242,6 +247,7 @@ struct Config {
     poll_secs: Option<f64>,
     club: Option<String>,
     ignore_missing_launch_angle: Option<bool>,
+    fallback_launch_angle_deg: Option<f64>,
     sim: Option<SimConfig>,
     csv: Option<CsvConfig>,
     http: Option<HttpConfig>,
@@ -492,8 +498,9 @@ impl CsvField {
         }
     }
 
-    /// Format one cell for a completed shot.
-    fn cell(self, shot_no: u64, d: &protocol::ShotData, club: Option<u8>) -> String {
+    /// Format one cell for a completed shot. `fallback_deg` is the
+    /// configured launch angle assumed for misread shots.
+    fn cell(self, shot_no: u64, d: &protocol::ShotData, club: Option<u8>, fallback_deg: f64) -> String {
         match self {
             Self::Shot => shot_no.to_string(),
             Self::Time => Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -512,9 +519,9 @@ impl CsvField {
                 }
             }
             // Same value the simulator receives: the radar's unmeasured
-            // launch sentinel (115°) is replaced by the low fallback.
+            // launch sentinel (115°) is replaced by the configured fallback.
             Self::LaunchAngle => {
-                let (v, _) = openconnect::sanitize_launch_angle(d.launch_angle_deg as f64);
+                let (v, _) = openconnect::sanitize_launch_angle(d.launch_angle_deg as f64, fallback_deg);
                 format!("{:.1}", v)
             }
             Self::LaunchDirection => format!("{:+.1}", d.launch_direction_deg),
@@ -582,10 +589,13 @@ fn parse_csv_fields(v: Option<&serde_yaml::Value>) -> Result<Vec<CsvField>> {
 struct CsvExport {
     file: std::fs::File,
     fields: Vec<CsvField>,
+    /// Launch angle assumed for misread shots (config
+    /// `fallback_launch_angle_deg`).
+    fallback_deg: f64,
 }
 
 impl CsvExport {
-    fn new(path: &Path, fields: Vec<CsvField>) -> Result<Self> {
+    fn new(path: &Path, fields: Vec<CsvField>, fallback_deg: f64) -> Result<Self> {
         // Header needed only for a fresh/empty file; appending to an
         // existing file must not duplicate the header.
         let needs_header = match std::fs::metadata(path) {
@@ -606,14 +616,18 @@ impl CsvExport {
             writeln!(file, "{header}").context("cannot write CSV header")?;
             file.flush().context("cannot flush CSV header")?;
         }
-        Ok(Self { file, fields })
+        Ok(Self {
+            file,
+            fields,
+            fallback_deg,
+        })
     }
 
     fn write_row(&mut self, shot_no: u64, d: &protocol::ShotData, club: Option<u8>) -> Result<()> {
         let cells = self
             .fields
             .iter()
-            .map(|f| f.cell(shot_no, d, club))
+            .map(|f| f.cell(shot_no, d, club, self.fallback_deg))
             .collect::<Vec<_>>();
         writeln!(self.file, "{}", cells.join(","))
             .with_context(|| "cannot write CSV row".to_string())?;
@@ -628,6 +642,24 @@ impl CsvExport {
 fn resolve_csv_file(template: &str) -> PathBuf {
     let ts = Local::now().format("%Y-%m-%d_%H%M%S");
     PathBuf::from(template.replace("{timestamp}", &ts.to_string()))
+}
+
+/// Resolve `fallback_launch_angle_deg`: omitted → the default low fallback
+/// ([`openconnect::DEFAULT_LAUNCH_ANGLE_DEG`]); an explicit value must itself
+/// be a plausible launch angle (within −5..60°, NaN excluded) — an
+/// implausible "fallback" would just re-inject the misread sentinel.
+fn resolve_fallback_launch_angle(value: Option<f64>) -> Result<f64> {
+    let v = value.unwrap_or(openconnect::DEFAULT_LAUNCH_ANGLE_DEG);
+    if openconnect::launch_angle_implausible(v) {
+        bail!(
+            "fallback_launch_angle_deg must be a plausible launch angle \
+             ({}..{}°, got {v}) — it replaces the radar's misread sentinel, \
+             so it must not be implausible itself",
+            openconnect::VLA_MIN_DEG,
+            openconnect::VLA_MAX_DEG
+        );
+    }
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -663,6 +695,7 @@ mod cfg_tests {
         assert_eq!(back.demo_count, Some(1));
         assert_eq!(back.sim_only, Some(false));
         assert_eq!(back.ignore_missing_launch_angle, Some(false));
+        assert_eq!(back.fallback_launch_angle_deg, Some(10.0));
         std::fs::remove_file(&p).ok();
     }
 
@@ -677,6 +710,33 @@ mod cfg_tests {
         let (cfg2, _) = load_config(&p).unwrap();
         assert_eq!(cfg2.ignore_missing_launch_angle, None);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn fallback_launch_angle_parses_and_validates() {
+        let p = tmp("fallback-vla");
+        std::fs::write(&p, "fallback_launch_angle_deg: 15.5\n").unwrap();
+        let (cfg, _) = load_config(&p).unwrap();
+        assert_eq!(cfg.fallback_launch_angle_deg, Some(15.5));
+        std::fs::remove_file(&p).ok();
+
+        // Omitted -> None -> resolved to the default (10°).
+        assert_eq!(
+            resolve_fallback_launch_angle(None).unwrap(),
+            openconnect::DEFAULT_LAUNCH_ANGLE_DEG
+        );
+        // Explicit plausible values pass, range bounds inclusive.
+        assert_eq!(resolve_fallback_launch_angle(Some(15.5)).unwrap(), 15.5);
+        assert_eq!(resolve_fallback_launch_angle(Some(0.0)).unwrap(), 0.0);
+        assert_eq!(resolve_fallback_launch_angle(Some(-5.0)).unwrap(), -5.0);
+        assert_eq!(resolve_fallback_launch_angle(Some(60.0)).unwrap(), 60.0);
+        // Implausible values are rejected (they would re-inject the
+        // misread sentinel); NaN too.
+        let err = format!("{:#}", resolve_fallback_launch_angle(Some(115.0)).unwrap_err());
+        assert!(err.contains("fallback_launch_angle_deg"), "got: {err}");
+        assert!(resolve_fallback_launch_angle(Some(60.5)).is_err());
+        assert!(resolve_fallback_launch_angle(Some(-5.5)).is_err());
+        assert!(resolve_fallback_launch_angle(Some(f64::NAN)).is_err());
     }
 
     #[test]
@@ -786,10 +846,10 @@ mod cfg_tests {
             "[shot, club, ball_speed, smash, launch_angle, carry]",
         )))
         .unwrap();
-        let mut csv = CsvExport::new(&p, fields).unwrap();
+        let mut csv = CsvExport::new(&p, fields, openconnect::DEFAULT_LAUNCH_ANGLE_DEG).unwrap();
         let mut d = openconnect::demo_shot_data();
         csv.write_row(1, &d, Some(protocol::CLUB_7_IRON)).unwrap();
-        // Radar sentinel → low fallback, same value the simulator receives.
+        // Radar sentinel → fallback angle, same value the simulator receives.
         d.launch_angle_deg = 115.0;
         csv.write_row(2, &d, None).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
@@ -810,6 +870,27 @@ mod cfg_tests {
     }
 
     #[test]
+    fn csv_uses_configured_fallback_angle() {
+        // fallback_launch_angle_deg changes the assumed angle for misreads.
+        let p = tmp("csv-fallback-vla");
+        let _ = std::fs::remove_file(&p);
+        let fields = parse_csv_fields(Some(&yaml_value("[shot, launch_angle]"))).unwrap();
+        let mut csv = CsvExport::new(&p, fields, 15.5).unwrap();
+        let mut d = openconnect::demo_shot_data();
+        d.launch_angle_deg = 115.0; // sentinel
+        csv.write_row(1, &d, None).unwrap();
+        // plausible angles are untouched, whatever the fallback is
+        let mut ok = openconnect::demo_shot_data();
+        ok.launch_angle_deg = 12.09;
+        csv.write_row(2, &ok, None).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "1,15.5", "got: {}", lines[1]);
+        assert_eq!(lines[2], "2,12.1", "got: {}", lines[2]);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
     fn csv_appends_across_sessions_without_duplicate_header() {
         let p = tmp("csv-append");
         let _ = std::fs::remove_file(&p);
@@ -817,12 +898,12 @@ mod cfg_tests {
         let d = openconnect::demo_shot_data();
         // Session 1: fresh file → header + one row.
         {
-            let mut csv = CsvExport::new(&p, fields.clone()).unwrap();
+            let mut csv = CsvExport::new(&p, fields.clone(), openconnect::DEFAULT_LAUNCH_ANGLE_DEG).unwrap();
             csv.write_row(1, &d, None).unwrap();
         }
         // Session 2: same path → rows append, header written only once.
         {
-            let mut csv = CsvExport::new(&p, fields.clone()).unwrap();
+            let mut csv = CsvExport::new(&p, fields.clone(), openconnect::DEFAULT_LAUNCH_ANGLE_DEG).unwrap();
             csv.write_row(1, &d, None).unwrap();
             csv.write_row(2, &d, None).unwrap();
         }
@@ -1041,11 +1122,11 @@ async fn send_shot_ack(
 /// True when the shot's launch angle was **not measured**: the radar reports
 /// an implausible value when the launch sensor fails (observed live: exactly
 /// 115.0°; NaN and anything outside the plausible golf range count too).
-/// Reuses the simulator bridge's plausibility check so "missing" and the
-/// fallback angle stay in sync — whatever the bridge would replace is a
-/// misread. Used by `ignore_missing_launch_angle`.
+/// Same check the fallback substitution uses, so "missing" and the
+/// `fallback_launch_angle_deg` assumption stay in sync. Used by
+/// `ignore_missing_launch_angle`.
 fn launch_angle_missing(d: &protocol::ShotData) -> bool {
-    openconnect::sanitize_launch_angle(d.launch_angle_deg as f64).1
+    openconnect::launch_angle_implausible(d.launch_angle_deg as f64)
 }
 
 #[cfg(test)]
@@ -1139,7 +1220,9 @@ async fn process_frame(
                 // subscribers — also before the bridge send moves `data`.
                 if let Some(h) = http {
                     h.shots.fetch_add(1, Ordering::Relaxed);
-                    let _ = h.shots_tx.send(httpserver::shot_event_json(shot_no, &data, club_now));
+                    let _ =
+                        h.shots_tx
+                            .send(httpserver::shot_event_json(shot_no, &data, club_now, h.fallback_deg));
                 }
                 // Forward the decoded shot to the simulator bridge (if enabled).
                 if let Some(tx) = bridge_tx {
@@ -1313,8 +1396,11 @@ async fn main() -> Result<()> {
 
     // Misread filter: drop shots whose launch angle was not measured
     // (115° sentinel / implausible) instead of forwarding them with the
-    // low fallback angle. Off by default.
+    // fallback angle. Off by default.
     let ignore_missing_launch = cfg.ignore_missing_launch_angle.unwrap_or(false);
+    // Launch angle assumed for misread shots that are forwarded (CSV / SSE /
+    // simulator bridge). Validated early so a bad value fails at startup.
+    let fallback_vla = resolve_fallback_launch_angle(cfg.fallback_launch_angle_deg)?;
 
     // ---- CSV shot export settings (validated even when disabled, so typos
     // surface at startup) ----
@@ -1387,9 +1473,9 @@ async fn main() -> Result<()> {
             None => "off".to_string(),
         },
         if ignore_missing_launch {
-            "drop"
+            "drop".to_string()
         } else {
-            "fallback"
+            format!("fallback({fallback_vla}°)")
         },
         if sim_enabled {
             format!(
@@ -1422,6 +1508,7 @@ async fn main() -> Result<()> {
             sim_enabled,
             sim_addr.clone(),
             http_club_tx,
+            fallback_vla,
         ))
     } else {
         None
@@ -1449,6 +1536,7 @@ async fn main() -> Result<()> {
                 sim_addr.clone(),
                 device_id.clone(),
                 Duration::from_secs_f64(sim_retry_secs),
+                fallback_vla,
             )
             .spawn(
                 log.clone(),
@@ -1488,9 +1576,12 @@ async fn main() -> Result<()> {
             // subscribers, so the endpoint can be tested without a radar.
             if let Some(h) = &http_state {
                 h.shots.fetch_add(1, Ordering::Relaxed);
-                let _ = h
-                    .shots_tx
-                    .send(httpserver::shot_event_json(i as u64 + 1, &variant, None));
+                let _ = h.shots_tx.send(httpserver::shot_event_json(
+                    i as u64 + 1,
+                    &variant,
+                    None,
+                    h.fallback_deg,
+                ));
             }
             if tx
                 .send(openconnect::BridgeMsg::Shot(variant))
@@ -1569,7 +1660,7 @@ async fn main() -> Result<()> {
     // CSV exporter (if enabled): file created/overwritten here with the
     // header row; one row appended per completed radar shot.
     let mut csv_out = if csv_enabled {
-        Some(CsvExport::new(&csv_path, csv_fields)?)
+        Some(CsvExport::new(&csv_path, csv_fields, fallback_vla)?)
     } else {
         None
     };
