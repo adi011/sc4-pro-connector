@@ -146,7 +146,9 @@ sim:
 csv:
   # true = write every completed radar shot as one row to the CSV file
   enabled: false
-  # output file — overwritten at each start (like the log file)
+  # output file — rows are APPENDED (the header is written once, when the
+  # file is new/empty). Put {timestamp} in the name for a separate file per
+  # session: shots-{timestamp}.csv → shots-2026-12-24_130956.csv
   file: shots.csv
   # fields to export: all, or a list of names. Available: shot, time,
   # club, ball_speed, club_speed (swing), smash, launch_angle,
@@ -524,8 +526,10 @@ fn parse_csv_fields(v: Option<&serde_yaml::Value>) -> Result<Vec<CsvField>> {
     Ok(out)
 }
 
-/// CSV shot exporter: creates/overwrites the file with a header row on
-/// construction, appends one row per completed shot.
+/// CSV shot exporter: appends one row per completed shot. The file is
+/// created if missing; the header row is written only when the file is new
+/// or empty (an existing file keeps its header and gains rows — sessions
+/// accumulate in one file unless `csv.file` contains `{timestamp}`).
 struct CsvExport {
     file: std::fs::File,
     fields: Vec<CsvField>,
@@ -533,15 +537,26 @@ struct CsvExport {
 
 impl CsvExport {
     fn new(path: &Path, fields: Vec<CsvField>) -> Result<Self> {
-        let mut file = std::fs::File::create(path)
-            .with_context(|| format!("cannot create CSV file {}", path.display()))?;
-        let header = fields
-            .iter()
-            .map(|f| f.header())
-            .collect::<Vec<_>>()
-            .join(",");
-        writeln!(file, "{header}").context("cannot write CSV header")?;
-        file.flush().context("cannot flush CSV header")?;
+        // Header needed only for a fresh/empty file; appending to an
+        // existing file must not duplicate the header.
+        let needs_header = match std::fs::metadata(path) {
+            Ok(m) => m.len() == 0,
+            Err(_) => true,
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .with_context(|| format!("cannot open CSV file {}", path.display()))?;
+        if needs_header {
+            let header = fields
+                .iter()
+                .map(|f| f.header())
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(file, "{header}").context("cannot write CSV header")?;
+            file.flush().context("cannot flush CSV header")?;
+        }
         Ok(Self { file, fields })
     }
 
@@ -555,6 +570,15 @@ impl CsvExport {
             .with_context(|| "cannot write CSV row".to_string())?;
         self.file.flush().context("cannot flush CSV row")
     }
+}
+
+/// Resolve `csv.file`: substitutes the `{timestamp}` placeholder with the
+/// session start time (`YYYY-MM-DD_HHMMSS`, filesystem-safe and sortable),
+/// so each session can get its own file (`shots-{timestamp}.csv`). Without
+/// the placeholder the name is used as-is (rows then append across sessions).
+fn resolve_csv_file(template: &str) -> PathBuf {
+    let ts = Local::now().format("%Y-%m-%d_%H%M%S");
+    PathBuf::from(template.replace("{timestamp}", &ts.to_string()))
 }
 
 #[cfg(test)]
@@ -720,6 +744,51 @@ mod cfg_tests {
         // no club → empty cell; sentinel launch → 10.0 fallback
         assert_eq!(lines[2], "2,,78.0,1.36,10.0,80.6", "got: {}", lines[2]);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn csv_appends_across_sessions_without_duplicate_header() {
+        let p = tmp("csv-append");
+        let _ = std::fs::remove_file(&p);
+        let fields = parse_csv_fields(Some(&yaml_value("[shot, carry]"))).unwrap();
+        let d = openconnect::demo_shot_data();
+        // Session 1: fresh file → header + one row.
+        {
+            let mut csv = CsvExport::new(&p, fields.clone()).unwrap();
+            csv.write_row(1, &d, None).unwrap();
+        }
+        // Session 2: same path → rows append, header written only once.
+        {
+            let mut csv = CsvExport::new(&p, fields.clone()).unwrap();
+            csv.write_row(1, &d, None).unwrap();
+            csv.write_row(2, &d, None).unwrap();
+        }
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "got: {lines:?}");
+        assert_eq!(lines[0], "shot,carry_yd");
+        assert_eq!(lines.iter().filter(|l| **l == lines[0]).count(), 1, "header duplicated");
+        assert_eq!(lines[3], "2,80.6", "got: {}", lines[3]);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn csv_filename_timestamp_placeholder() {
+        // no placeholder → name used as-is
+        assert_eq!(resolve_csv_file("shots.csv"), PathBuf::from("shots.csv"));
+        // placeholder → replaced with YYYY-MM-DD_HHMMSS (sortable, fs-safe)
+        let p = resolve_csv_file("shots-{timestamp}.csv");
+        let name = p.file_name().unwrap().to_str().unwrap();
+        let stem = name.strip_prefix("shots-").unwrap().strip_suffix(".csv").unwrap();
+        assert_eq!(stem.len(), 17, "got: {name}"); // 2026-12-24_130956
+        let bytes = stem.as_bytes();
+        assert!(bytes[..4].iter().all(u8::is_ascii_digit));
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[10], b'_');
+        assert!(bytes[11..].iter().all(u8::is_ascii_digit));
+        // multiple occurrences all replaced
+        let p2 = resolve_csv_file("{timestamp}-a-{timestamp}.csv");
+        assert!(!p2.to_str().unwrap().contains('{'), "got: {}", p2.display());
     }
 
     #[test]
@@ -1126,8 +1195,8 @@ async fn main() -> Result<()> {
     let csv_cfg = cfg.csv.unwrap_or_default();
     let csv_enabled = csv_cfg.enabled.unwrap_or(false);
     let csv_fields = parse_csv_fields(csv_cfg.fields.as_ref())?;
-    let csv_path = PathBuf::from(
-        csv_cfg
+    let csv_path = resolve_csv_file(
+        &csv_cfg
             .file
             .clone()
             .unwrap_or_else(|| DEFAULT_CSV_FILE.to_string()),

@@ -108,7 +108,7 @@ sim:
 
 csv:
   enabled: false       # true = export every shot as a CSV row
-  file: shots.csv      # overwritten at each start
+  file: shots.csv      # appended; use {timestamp} for a per-session file
   fields: all          # or an explicit list (see below)
 
 demo_shot: false       # test modes (need sim.enabled)
@@ -119,10 +119,13 @@ sim_only: false
 ## CSV shot export
 
 Optional (off by default). With `csv.enabled: true`, every completed radar
-shot is appended as one row to `csv.file` (default `shots.csv`, overwritten
-at each start, like the log). `csv.fields` selects the columns — `all`
-(default) or an explicit list; speeds export in **mph**, distances in
-**yards**, angles in degrees, spin in rpm:
+shot is appended as one row to `csv.file` (default `shots.csv`). Rows are
+**appended**, not overwritten: the header is written once (when the file is
+new/empty) and each session adds rows to the same file. Put `{timestamp}`
+in the name for a separate file per session, e.g.
+`shots-{timestamp}.csv` → `shots-2026-12-24_130956.csv`. `csv.fields`
+selects the columns — `all` (default) or an explicit list; speeds export in
+**mph**, distances in **yards**, angles in degrees, spin in rpm:
 
 | field | column | notes |
 |---|---|---|
